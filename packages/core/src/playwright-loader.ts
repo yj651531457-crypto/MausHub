@@ -43,6 +43,7 @@ export interface PlaywrightLocatorLike {
 export interface PlaywrightPageLike {
   url(): string;
   isClosed(): boolean;
+  bringToFront?(): Promise<void>;
   goto(url: string, options?: Record<string, unknown>): Promise<unknown>;
   waitForSelector(selector: string, options?: Record<string, unknown>): Promise<unknown>;
   waitForEvent(event: string, options?: Record<string, unknown>): Promise<{

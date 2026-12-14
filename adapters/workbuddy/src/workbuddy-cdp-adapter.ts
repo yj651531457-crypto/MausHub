@@ -1,5 +1,7 @@
+import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
+import path from 'node:path';
 import {
   MausHubError,
   PLATFORM_MODEL_CATALOGS,
@@ -10,7 +12,9 @@ import {
   type CompletionEvidence,
   type ExecutionEvent,
   type ExecutionReceipt,
+  type HealthCheckOptions,
   type HealthStatus,
+  type LaunchWindowResult,
   type NativeSession,
   type RecoveryResult,
   type SessionRequest,
@@ -25,9 +29,53 @@ import {
 export interface WorkBuddyCdpAdapterOptions {
   cdpUrl?: string;
   mediaDir: string;
+  workbuddyExePath?: string;
   maxWaitMs?: number;
   pollIntervalMs?: number;
   withPage?: <T>(fn: (page: PlaywrightPageLike) => Promise<T>) => Promise<T>;
+}
+
+function resolveWorkBuddyExePath(explicit?: string): string | null {
+  const candidates = [
+    explicit,
+    process.env.MAUSHUB_WORKBUDDY_EXE,
+    'D:\\workbuddy\\WorkBuddy.exe',
+    path.join(process.env.LOCALAPPDATA ?? '', 'Programs', 'WorkBuddy', 'WorkBuddy.exe'),
+  ].filter((p): p is string => Boolean(p && p.trim()));
+  for (const p of candidates) {
+    if (fs.existsSync(p)) return p;
+  }
+  return null;
+}
+
+function bringWorkBuddyWindowToFront(): Promise<boolean> {
+  const script = [
+    'Add-Type @"',
+    'using System;',
+    'using System.Runtime.InteropServices;',
+    'public class Win32Activate {',
+    '  [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);',
+    '  [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);',
+    '}',
+    '"@',
+    "$p = Get-Process -Name 'WorkBuddy-app','WorkBuddy' -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne 0 } | Select-Object -First 1",
+    'if ($p) { [Win32Activate]::ShowWindow($p.MainWindowHandle, 9) | Out-Null; [Win32Activate]::SetForegroundWindow($p.MainWindowHandle) | Out-Null; Write-Output "FOUND" }',
+  ].join('; ');
+
+  return new Promise<boolean>((resolve) => {
+    const child = spawn(
+      'powershell.exe',
+      ['-NoProfile', '-NonInteractive', '-Command', script],
+      { stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true },
+    );
+    let out = '';
+    child.stdout.setEncoding('utf8');
+    child.stdout.on('data', (c: string) => {
+      out += c;
+    });
+    child.on('error', () => resolve(false));
+    child.on('close', () => resolve(out.includes('FOUND')));
+  });
 }
 
 const WORKBUDDY_MODEL_LABELS: Record<string, string | null> = {
@@ -340,7 +388,7 @@ export class WorkBuddyCdpAdapter implements AgentAdapter {
     };
   }
 
-  async health(): Promise<HealthStatus> {
+  async health(_options?: HealthCheckOptions): Promise<HealthStatus> {
     const checkedAt = new Date().toISOString();
     if (this.options.withPage) {
       try {
@@ -349,7 +397,7 @@ export class WorkBuddyCdpAdapter implements AgentAdapter {
           platformId: this.id,
           ok: snap.ready,
           authenticated: snap.ready,
-          reason: snap.ready ? undefined : 'WorkBuddy composer not ready',
+          reason: snap.ready ? 'CDP 已连接，聊天窗口就绪' : 'WorkBuddy 输入框未就绪',
           checkedAt,
         };
       } catch (err) {
@@ -366,7 +414,7 @@ export class WorkBuddyCdpAdapter implements AgentAdapter {
     try {
       const base = this.cdpUrl.replace(/\/+$/, '');
       const res = await fetch(`${base}/json/list`, {
-        signal: AbortSignal.timeout(2000),
+        signal: AbortSignal.timeout(2500),
       });
       if (!res.ok) {
         return {
@@ -388,7 +436,7 @@ export class WorkBuddyCdpAdapter implements AgentAdapter {
         platformId: this.id,
         ok: found,
         authenticated: found,
-        reason: found ? undefined : 'WorkBuddy renderer page not found on CDP',
+        reason: found ? 'CDP 已连接，聊天窗口就绪' : '未检测到 WorkBuddy 聊天窗口（请确认客户端已启动）',
         checkedAt,
       };
     } catch (err) {
@@ -400,6 +448,65 @@ export class WorkBuddyCdpAdapter implements AgentAdapter {
         checkedAt,
       };
     }
+  }
+
+  async openVisibleWindow(): Promise<LaunchWindowResult> {
+    const base = this.cdpUrl.replace(/\/+$/, '');
+    let cdpPort = '9223';
+    try {
+      const parsed = new URL(base);
+      if (parsed.port) cdpPort = parsed.port;
+    } catch {
+      // keep default 9223
+    }
+
+    const exePath = resolveWorkBuddyExePath(this.options.workbuddyExePath);
+    let cdpAlive = false;
+    try {
+      const res = await fetch(`${base}/json/version`, { signal: AbortSignal.timeout(1500) });
+      cdpAlive = res.ok;
+    } catch {
+      cdpAlive = false;
+    }
+
+    if (cdpAlive) {
+      const brought = await bringWorkBuddyWindowToFront();
+      if (brought) {
+        return {
+          ok: true,
+          message: '已前置显示 WorkBuddy 桌面客户端窗口',
+        };
+      }
+      if (exePath) {
+        const child = spawn(exePath, [], { detached: true, stdio: 'ignore' });
+        child.unref();
+        return {
+          ok: true,
+          message: '已唤起 WorkBuddy 桌面客户端窗口',
+        };
+      }
+      return {
+        ok: true,
+        message: 'WorkBuddy 后台 CDP 已连接（请从系统托盘打开主窗口）',
+      };
+    }
+
+    if (!exePath) {
+      return {
+        ok: false,
+        message: '未找到 WorkBuddy.exe，请在 config.json 中配置 workbuddyExePath',
+      };
+    }
+
+    const child = spawn(exePath, [`--remote-debugging-port=${cdpPort}`], {
+      detached: true,
+      stdio: 'ignore',
+    });
+    child.unref();
+    return {
+      ok: true,
+      message: `已启动 WorkBuddy 桌面客户端（CDP 端口 ${cdpPort}），请稍候几秒再探测`,
+    };
   }
 
   async createSession(request: SessionRequest): Promise<NativeSession> {

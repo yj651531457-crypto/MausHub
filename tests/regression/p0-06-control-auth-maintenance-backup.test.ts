@@ -467,4 +467,159 @@ describe('P0-06 Regression: Maintenance/Pause, Confirmations, Cancel, Delivery C
     });
     expect(supAuth.status).toBe(200);
   });
+
+  it('supports empty-body POST health probe with forceLaunch, WxMemSync endpoints, disk logs, and Supervisor auth forwarding', async () => {
+    const token = 'test-sync-token-abc';
+    let lastHealthOpts: { forceLaunch?: boolean } | undefined;
+
+    const customAdapter: AgentAdapter = {
+      id: 'muse',
+      capabilities: (): AgentCapabilities => ({
+        platformId: 'muse',
+        supportsStreaming: true,
+        supportsAttachments: false,
+        supportsSessionCreation: true,
+        supportsSessionResume: true,
+        supportsCancel: true,
+        maxConcurrentSessions: 1,
+        models: ['muse-default'],
+      }),
+      health: async (opts) => {
+        lastHealthOpts = opts;
+        return {
+          platformId: 'muse',
+          ok: true,
+          authenticated: true,
+          reason: opts?.forceLaunch ? 'Deep live checked' : 'Lazy checked',
+          checkedAt: new Date().toISOString(),
+        };
+      },
+      openVisibleWindow: async () => ({
+        ok: true,
+        url: 'https://muse.ai/',
+        message: 'Launched test window',
+      }),
+      createSession: async (req: SessionRequest) => ({
+        platformId: 'muse',
+        nativeSessionId: `real-${req.generation}`,
+        generation: req.generation,
+        createdAt: new Date().toISOString(),
+      }),
+      resumeSession: async () => {},
+      submit: async (task: AgentTask): Promise<ExecutionReceipt> => ({
+        taskId: task.taskId,
+        platformId: 'muse',
+        nativeSessionId: task.nativeSession.nativeSessionId,
+        externalRunId: 'run-x',
+        submittedAt: new Date().toISOString(),
+      }),
+      async *observe(): AsyncIterable<ExecutionEvent> {
+        yield {
+          type: 'completed',
+          finalText: 'ok',
+          attachments: [],
+          evidence: makeEvidence(),
+          at: new Date().toISOString(),
+        };
+      },
+      cancel: async () => ({ cancelled: true }),
+      recover: async () => ({ status: 'unrecoverable', reason: 'none' }),
+    };
+
+    const { runtime, dir } = await bootTestRuntime({
+      adapters: [customAdapter],
+      controlToken: token,
+    });
+
+    // 1. Empty-body POST /api/agents/muse/health without content-type must succeed and pass forceLaunch: true
+    const probeRes = await fetch(`${runtime.urls.control}/api/agents/muse/health`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${token}` },
+    });
+    expect(probeRes.status).toBe(200);
+    const probeJson = (await probeRes.json()) as { health: { ok: boolean; reason?: string } };
+    expect(probeJson.health.ok).toBe(true);
+    expect(probeJson.health.reason).toBe('Deep live checked');
+    expect(lastHealthOpts?.forceLaunch).toBe(true);
+
+    // 1b. POST /api/agents/muse/launch triggers openVisibleWindow; unknown platform returns 404
+    const launchRes = await fetch(`${runtime.urls.control}/api/agents/muse/launch`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${token}` },
+    });
+    expect(launchRes.status).toBe(200);
+    const launchJson = (await launchRes.json()) as {
+      ok: boolean;
+      platformId: string;
+      message: string;
+    };
+    expect(launchJson.ok).toBe(true);
+    expect(launchJson.platformId).toBe('muse');
+    expect(launchJson.message).toBe('Launched test window');
+
+    const launch404 = await fetch(`${runtime.urls.control}/api/agents/unknown/launch`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${token}` },
+    });
+    expect(launch404.status).toBe(404);
+
+    // 2. GET /api/overview includes wxMemSync and supervisor fields
+    const ovRes = await fetch(`${runtime.urls.control}/api/overview`, {
+      headers: { authorization: `Bearer ${token}` },
+    });
+    expect(ovRes.status).toBe(200);
+    const ovJson = (await ovRes.json()) as { wxMemSync?: unknown; supervisor?: unknown };
+    expect(ovJson.wxMemSync).toBeDefined();
+    expect(ovJson.supervisor).toBeDefined();
+
+    // 3. GET /api/logs/disk returns { path, lines }
+    fs.mkdirSync(path.join(dir, 'logs'), { recursive: true });
+    fs.writeFileSync(path.join(dir, 'logs', 'server.log'), 'line1\nline2\n', 'utf8');
+    const diskLogsRes = await fetch(`${runtime.urls.control}/api/logs/disk?lines=10`, {
+      headers: { authorization: `Bearer ${token}` },
+    });
+    expect(diskLogsRes.status).toBe(200);
+    const diskLogsJson = (await diskLogsRes.json()) as { path: string; lines: string[] };
+    expect(diskLogsJson.lines).toEqual(['line1', 'line2']);
+
+    // 4. Supervisor auth forwarding on /api/services/maushub-server/restart and /api/settings sync
+    const supDir = createTempDir('maushub-p006-sup2-');
+    dirs.push(supDir);
+    const sup = new MausHubSupervisor({
+      port: 0,
+      dataDir: supDir,
+      autoSpawnServer: false,
+      controlUrl: runtime.urls.control,
+      controlToken: token,
+    });
+    await sup.start();
+    cleanups.push(() => sup.stop());
+    const supAddr = (sup as unknown as { app: { server: { address(): { port: number } } } }).app.server.address();
+    runtime.settings.supervisorUrl = `http://127.0.0.1:${supAddr.port}`;
+
+    const restartProxyRes = await fetch(`${runtime.urls.control}/api/services/maushub-server/restart`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${token}` },
+    });
+    expect(restartProxyRes.status).toBe(200);
+
+    const patchSyncRes = await fetch(`${runtime.urls.control}/api/settings`, {
+      method: 'PATCH',
+      headers: {
+        'content-type': 'application/json',
+        authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({ intakePaused: true, maintenanceMode: true }),
+    });
+    expect(patchSyncRes.status).toBe(200);
+    const patchSyncJson = (await patchSyncRes.json()) as { supervisorSynced?: boolean };
+    expect(patchSyncJson.supervisorSynced).toBe(true);
+
+    const supStatus = (await (await fetch(`http://127.0.0.1:${supAddr.port}/status`)).json()) as {
+      intakePaused: boolean;
+      maintenanceMode: boolean;
+    };
+    expect(supStatus.intakePaused).toBe(true);
+    expect(supStatus.maintenanceMode).toBe(true);
+  });
 });

@@ -11,7 +11,9 @@ import {
   type CompletionEvidence,
   type ExecutionEvent,
   type ExecutionReceipt,
+  type HealthCheckOptions,
   type HealthStatus,
+  type LaunchWindowResult,
   type NativeSession,
   type RecoveryResult,
   type SessionRequest,
@@ -70,6 +72,7 @@ export class YuanbaoPlaywrightAdapter implements AgentAdapter {
   public readonly id = 'yuanbao';
   private context: PlaywrightContextLike | null = null;
   private page: PlaywrightPageLike | null = null;
+  private currentHeadless: boolean | null = null;
   private readonly activeRuns = new Map<
     string,
     {
@@ -100,7 +103,7 @@ export class YuanbaoPlaywrightAdapter implements AgentAdapter {
     return this.options.yuanbaoUrl ?? 'https://yuanbao.tencent.com/chat/naQivTmsDa';
   }
 
-  private async ensurePage(): Promise<PlaywrightPageLike> {
+  private async ensurePage(opts?: { headless?: boolean }): Promise<PlaywrightPageLike> {
     if (this.options.pageProvider) {
       return this.options.pageProvider();
     }
@@ -109,9 +112,10 @@ export class YuanbaoPlaywrightAdapter implements AgentAdapter {
       fs.mkdirSync(this.options.profileDir, { recursive: true });
       const pw = loadPlaywrightCore();
       const executablePath = findBrowserExecutable(pw);
+      const wantHeadless = opts?.headless ?? this.options.headless ?? true;
       this.context = await pw.chromium.launchPersistentContext(this.options.profileDir, {
         executablePath,
-        headless: this.options.headless ?? true,
+        headless: wantHeadless,
         viewport: { width: 1280, height: 900 },
         args: [
           '--disable-blink-features=AutomationControlled',
@@ -119,9 +123,11 @@ export class YuanbaoPlaywrightAdapter implements AgentAdapter {
           '--no-default-browser-check',
         ],
       });
+      this.currentHeadless = wantHeadless;
       this.context.on('close', () => {
         this.context = null;
         this.page = null;
+        this.currentHeadless = null;
       });
     }
 
@@ -353,34 +359,37 @@ export class YuanbaoPlaywrightAdapter implements AgentAdapter {
     }
   }
 
-  async health(): Promise<HealthStatus> {
-    if (!this.page || this.page.isClosed()) {
+  async health(options?: HealthCheckOptions): Promise<HealthStatus> {
+    if ((!this.page || this.page.isClosed()) && !options?.forceLaunch) {
       const hasProfile = fs.existsSync(this.options.profileDir);
       return {
         platformId: this.id,
         ok: hasProfile,
         authenticated: hasProfile,
-        reason: hasProfile ? 'Ready (lazy browser profile)' : 'Profile not initialized',
+        reason: hasProfile
+          ? '休眠待命（本地配置就绪，点“立即探测”可实测登录）'
+          : '本地浏览器配置未初始化',
         checkedAt: new Date().toISOString(),
       };
     }
     try {
-      const pop = await this.dismissPopups(this.page);
+      const page = !this.page || this.page.isClosed() ? await this.ensurePage() : this.page;
+      const pop = await this.dismissPopups(page);
       if (pop.blockedByAuth) {
         return {
           platformId: this.id,
           ok: false,
           authenticated: false,
-          reason: 'Yuanbao login modal or captcha detected',
+          reason: '检测到元宝登录弹窗或验证码，需要重新登录',
           checkedAt: new Date().toISOString(),
         };
       }
-      const snap = await this.inspectPage(this.page);
+      const snap = await this.inspectPage(page);
       return {
         platformId: this.id,
         ok: snap.loggedIn,
         authenticated: snap.loggedIn,
-        reason: snap.loggedIn ? undefined : 'Yuanbao not logged in',
+        reason: snap.loggedIn ? '浏览器已连接，登录态正常' : '元宝未登录或登录已过期',
         checkedAt: new Date().toISOString(),
       };
     } catch (err) {
@@ -637,9 +646,37 @@ export class YuanbaoPlaywrightAdapter implements AgentAdapter {
     };
   }
 
+  async openVisibleWindow(): Promise<LaunchWindowResult> {
+    if (this.activeRuns.size > 0) {
+      return {
+        ok: false,
+        message: '元宝当前有任务正在执行，请等待完成或取消后再打开可视化窗口',
+      };
+    }
+    if (this.context && this.currentHeadless === false && this.page && !this.page.isClosed()) {
+      await this.page.bringToFront?.().catch(() => {});
+      return {
+        ok: true,
+        url: this.page.url(),
+        message: '已将元宝浏览器窗口前置显示',
+      };
+    }
+    if (this.context && this.currentHeadless !== false) {
+      await this.close();
+    }
+    const page = await this.ensurePage({ headless: false });
+    await page.bringToFront?.().catch(() => {});
+    return {
+      ok: true,
+      url: page.url(),
+      message: '已拉起元宝可视化浏览器窗口（关闭窗口后自动恢复后台模式）',
+    };
+  }
+
   async close(): Promise<void> {
     await this.context?.close().catch(() => {});
     this.context = null;
     this.page = null;
+    this.currentHeadless = null;
   }
 }

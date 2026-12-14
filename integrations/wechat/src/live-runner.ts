@@ -326,6 +326,7 @@ export class WeChatLiveRunner {
 
   async flushOnce(): Promise<void> {
     if (this.flushing) return;
+    if (!this.options.bridge.hasDueOutbox()) return;
     this.flushing = true;
     try {
       const creds = await this.options.getCredentials();

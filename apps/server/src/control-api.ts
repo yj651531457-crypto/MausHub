@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { gzipSync } from 'node:zlib';
 import Fastify, { type FastifyInstance } from 'fastify';
 import { desc, eq } from 'drizzle-orm';
 import { runWorkBuddyCheckin } from '@maushub/adapter-workbuddy';
@@ -24,8 +25,8 @@ import {
   type SecretStore,
 } from '@maushub/security';
 import { SessionManager } from '@maushub/session-manager';
-import type { WeChatBridgeCore, WeChatLiveRunner } from '@maushub/wechat';
-import type { WxMemSyncClient } from '@maushub/wxmemsync';
+import { IlinkClient, type WeChatBridgeCore, type WeChatLiveRunner } from '@maushub/wechat';
+import type { WxMemSyncClient, WxMemSyncHealth } from '@maushub/wxmemsync';
 
 export interface ServerSettingsState {
   intakePaused: boolean;
@@ -54,6 +55,7 @@ export interface ControlApiOptions {
   wechatBridge?: WeChatBridgeCore;
   wechatOwnerId?: string;
   wechatLiveRunner?: WeChatLiveRunner | null;
+  ilinkClient?: IlinkClient;
   ombReader?: OmbDataReader | null;
   eventBus: MausHubEventBus;
   settings: ServerSettingsState;
@@ -155,56 +157,222 @@ export function createControlApiServer(options: ControlApiOptions): FastifyInsta
     }
   });
 
+  const buildSupervisorHeaders = (withJsonBody = false): Record<string, string> => {
+    const headers: Record<string, string> = {};
+    const token = getToken();
+    if (token) {
+      headers.authorization = `Bearer ${token}`;
+    }
+    if (withJsonBody) {
+      headers['content-type'] = 'application/json';
+    }
+    return headers;
+  };
+
   const healthCache = new Map<string, { value: HealthStatus; expiresAt: number }>();
-  const HEALTH_CACHE_TTL_MS = 15_000;
-  const HEALTH_PROBE_TIMEOUT_MS = 2500;
+  const inFlightProbes = new Map<string, Promise<HealthStatus>>();
+  const HEALTH_CACHE_TTL_MS = 30_000;
+  const PASSIVE_PROBE_TIMEOUT_MS = 1200;
+  const DEEP_PROBE_TIMEOUT_MS = 20_000;
 
   const probeAdapterHealth = async (
     adapter: AgentAdapter,
-    forceRefresh = false,
+    opts: { forceRefresh?: boolean; forceLaunch?: boolean; timeoutMs?: number } = {},
   ): Promise<HealthStatus> => {
+    const forceRefresh = Boolean(opts.forceRefresh);
+    const forceLaunch = Boolean(opts.forceLaunch);
+    const timeoutMs = opts.timeoutMs ?? PASSIVE_PROBE_TIMEOUT_MS;
     const nowMs = Date.now();
     const cached = healthCache.get(adapter.id);
     if (!forceRefresh && cached && cached.expiresAt > nowMs) {
       return cached.value;
     }
 
-    let timeoutHandle: NodeJS.Timeout | null = null;
-    try {
-      const result = await Promise.race([
-        adapter.health(),
-        new Promise<HealthStatus>((resolve) => {
-          timeoutHandle = setTimeout(() => {
-            resolve({
-              platformId: adapter.id,
-              ok: false,
-              authenticated: false,
-              reason: `Health check timed out after ${HEALTH_PROBE_TIMEOUT_MS}ms`,
-              checkedAt: new Date().toISOString(),
+    const existing = inFlightProbes.get(adapter.id);
+    if (existing && !forceLaunch) {
+      return existing;
+    }
+
+    const run = (async (): Promise<HealthStatus> => {
+      let timeoutHandle: NodeJS.Timeout | null = null;
+      try {
+        const result = await Promise.race([
+          adapter.health({ forceLaunch }),
+          new Promise<HealthStatus>((resolve) => {
+            timeoutHandle = setTimeout(() => {
+              resolve({
+                platformId: adapter.id,
+                ok: false,
+                authenticated: false,
+                reason: `探测超时 (${timeoutMs}ms)`,
+                checkedAt: new Date().toISOString(),
+              });
+            }, timeoutMs);
+          }),
+        ]);
+        healthCache.set(adapter.id, {
+          value: result,
+          expiresAt: Date.now() + (result.ok ? HEALTH_CACHE_TTL_MS : 10_000),
+        });
+        return result;
+      } catch (err) {
+        const fallback: HealthStatus = {
+          platformId: adapter.id,
+          ok: false,
+          authenticated: false,
+          reason: err instanceof Error ? err.message : String(err),
+          checkedAt: new Date().toISOString(),
+        };
+        healthCache.set(adapter.id, { value: fallback, expiresAt: Date.now() + 10_000 });
+        return fallback;
+      } finally {
+        if (timeoutHandle) clearTimeout(timeoutHandle);
+      }
+    })().finally(() => {
+      inFlightProbes.delete(adapter.id);
+    });
+
+    inFlightProbes.set(adapter.id, run);
+    return run;
+  };
+
+  const getOverviewPlatformsHealth = async (): Promise<HealthStatus[]> => {
+    const adapters = options.registry.listAdapters();
+    const nowMs = Date.now();
+    return Promise.all(
+      adapters.map(async (adapter) => {
+        const cached = healthCache.get(adapter.id);
+        if (cached) {
+          if (cached.expiresAt <= nowMs && !inFlightProbes.has(adapter.id)) {
+            void probeAdapterHealth(adapter, {
+              forceRefresh: true,
+              forceLaunch: false,
+              timeoutMs: PASSIVE_PROBE_TIMEOUT_MS,
             });
-          }, HEALTH_PROBE_TIMEOUT_MS);
+          }
+          return cached.value;
+        }
+        return probeAdapterHealth(adapter, {
+          forceRefresh: false,
+          forceLaunch: false,
+          timeoutMs: 800,
+        });
+      }),
+    );
+  };
+
+  let wxMemSyncCache: { value: WxMemSyncHealth; expiresAt: number } | null = null;
+  let wxMemSyncInFlight: Promise<WxMemSyncHealth> | null = null;
+  const WXMEMSYNC_CACHE_TTL_MS = 30_000;
+
+  const refreshWxMemSync = (): Promise<WxMemSyncHealth> => {
+    if (wxMemSyncInFlight) return wxMemSyncInFlight;
+    let timer: NodeJS.Timeout | null = null;
+    wxMemSyncInFlight = Promise.race([
+      options.wxMemSyncClient.health(),
+      new Promise<WxMemSyncHealth>((resolve) => {
+        timer = setTimeout(() => {
+          resolve({
+            ok: false,
+            baseUrl: 'http://127.0.0.1:8798',
+            error: 'WxMemSync health check timed out',
+          });
+        }, 3500);
+      }),
+    ])
+      .then((res) => {
+        wxMemSyncCache = {
+          value: res,
+          expiresAt: Date.now() + (res.ok ? WXMEMSYNC_CACHE_TTL_MS : 10_000),
+        };
+        return res;
+      })
+      .finally(() => {
+        if (timer) clearTimeout(timer);
+        wxMemSyncInFlight = null;
+      });
+    return wxMemSyncInFlight;
+  };
+
+  const getCachedWxMemSyncHealth = async (
+    forceRefresh = false,
+    waitIfCold = false,
+  ): Promise<WxMemSyncHealth> => {
+    if (forceRefresh) {
+      return refreshWxMemSync();
+    }
+    const nowMs = Date.now();
+    if (wxMemSyncCache) {
+      if (wxMemSyncCache.expiresAt <= nowMs) {
+        void refreshWxMemSync();
+      }
+      return wxMemSyncCache.value;
+    }
+    const pending = refreshWxMemSync();
+    if (!waitIfCold) {
+      return { ok: false, baseUrl: 'http://127.0.0.1:8798', error: '正在检测中...' };
+    }
+    let timer: NodeJS.Timeout | null = null;
+    try {
+      return await Promise.race([
+        pending,
+        new Promise<WxMemSyncHealth>((resolve) => {
+          timer = setTimeout(() => {
+            resolve({ ok: false, baseUrl: 'http://127.0.0.1:8798', error: '正在检测中...' });
+          }, 600);
         }),
       ]);
-      healthCache.set(adapter.id, { value: result, expiresAt: Date.now() + HEALTH_CACHE_TTL_MS });
-      return result;
-    } catch (err) {
-      const fallback: HealthStatus = {
-        platformId: adapter.id,
-        ok: false,
-        authenticated: false,
-        reason: err instanceof Error ? err.message : String(err),
-        checkedAt: new Date().toISOString(),
-      };
-      healthCache.set(adapter.id, { value: fallback, expiresAt: Date.now() + 5000 });
-      return fallback;
     } finally {
-      if (timeoutHandle) clearTimeout(timeoutHandle);
+      if (timer) clearTimeout(timer);
     }
   };
 
-  const getCachedPlatformsHealth = async (forceRefresh = false): Promise<HealthStatus[]> => {
-    const adapters = options.registry.listAdapters();
-    return Promise.all(adapters.map((a) => probeAdapterHealth(a, forceRefresh)));
+  interface SupervisorSummary {
+    online: boolean;
+    services: Array<Record<string, unknown>>;
+  }
+
+  let supervisorCache: { value: SupervisorSummary; expiresAt: number } | null = null;
+  let supervisorInFlight: Promise<SupervisorSummary> | null = null;
+  const SUPERVISOR_CACHE_TTL_MS = 10_000;
+
+  const fetchSupervisorLive = (): Promise<SupervisorSummary> => {
+    if (supervisorInFlight) return supervisorInFlight;
+    supervisorInFlight = fetch(`${options.settings.supervisorUrl}/status`, {
+      signal: AbortSignal.timeout(1500),
+    })
+      .then(async (res) => {
+        if (!res.ok) return { online: false, services: [] };
+        const data = (await res.json()) as { services?: Array<Record<string, unknown>> };
+        return {
+          online: true,
+          services: Array.isArray(data.services) ? data.services : [],
+        };
+      })
+      .catch(() => ({ online: false, services: [] }))
+      .then((summary) => {
+        supervisorCache = {
+          value: summary,
+          expiresAt: Date.now() + SUPERVISOR_CACHE_TTL_MS,
+        };
+        return summary;
+      })
+      .finally(() => {
+        supervisorInFlight = null;
+      });
+    return supervisorInFlight;
+  };
+
+  const getCachedSupervisorSummary = (): SupervisorSummary => {
+    const nowMs = Date.now();
+    if (supervisorCache) {
+      if (supervisorCache.expiresAt <= nowMs) {
+        void fetchSupervisorLive();
+      }
+      return supervisorCache.value;
+    }
+    void fetchSupervisorLive();
+    return { online: false, services: [] };
   };
 
   app.get('/api/health', async () => {
@@ -243,11 +411,13 @@ export function createControlApiServer(options: ControlApiOptions): FastifyInsta
       .where(eq(pendingConfirmations.status, 'open'))
       .all();
 
-    const platforms = await getCachedPlatformsHealth(false);
+    const platforms = await getOverviewPlatformsHealth();
     const wechat = options.wechatLiveRunner?.getStatus() ?? {
       running: false,
       connected: false,
     };
+    const wxMemSync = await getCachedWxMemSyncHealth(false, false);
+    const supervisor = getCachedSupervisorSummary();
 
     return {
       ok: platforms.every((p) => p.ok),
@@ -258,6 +428,8 @@ export function createControlApiServer(options: ControlApiOptions): FastifyInsta
       openConfirmationCount: openConfirmations.length,
       platforms,
       wechat,
+      wxMemSync,
+      supervisor,
       activeTasks: activeTasks.slice(0, 20),
       openConfirmations: openConfirmations.slice(0, 20),
       checkedAt: new Date().toISOString(),
@@ -282,8 +454,29 @@ export function createControlApiServer(options: ControlApiOptions): FastifyInsta
     async (req, reply) => {
       const adapter = options.registry.getAdapter(req.params.platform);
       if (!adapter) return reply.code(404).send({ error: 'Adapter not found' });
-      const health = await probeAdapterHealth(adapter, true);
+      const health = await probeAdapterHealth(adapter, {
+        forceRefresh: true,
+        forceLaunch: true,
+        timeoutMs: DEEP_PROBE_TIMEOUT_MS,
+      });
       return { health };
+    },
+  );
+
+  app.post<{ Params: { platform: string } }>(
+    '/api/agents/:platform/launch',
+    async (req, reply) => {
+      const adapter = options.registry.getAdapter(req.params.platform);
+      if (!adapter) return reply.code(404).send({ error: 'Adapter not found' });
+      if (!adapter.openVisibleWindow) {
+        return reply.code(400).send({ error: `平台 ${adapter.id} 不支持拉起可视化窗口` });
+      }
+      const result = await adapter.openVisibleWindow();
+      healthCache.delete(adapter.id);
+      if (!result.ok) {
+        return reply.code(409).send({ ...result, platformId: adapter.id });
+      }
+      return { ...result, platformId: adapter.id };
     },
   );
 
@@ -391,6 +584,91 @@ export function createControlApiServer(options: ControlApiOptions): FastifyInsta
     return { ok: true };
   });
 
+  app.post('/api/wechat/login/start', async (_req, reply) => {
+    try {
+      const ilink = options.ilinkClient ?? new IlinkClient();
+      const qr = await ilink.getBotQrCode();
+      return {
+        ok: true,
+        qrcode: qr.qrcode,
+        qrcodeImgContent: qr.qrcode_img_content,
+      };
+    } catch (err) {
+      return reply.code(502).send({
+        ok: false,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  });
+
+  app.get<{ Querystring: { qrcode?: string } }>('/api/wechat/login/poll', async (req, reply) => {
+    const qrcode = typeof req.query?.qrcode === 'string' ? req.query.qrcode.trim() : '';
+    if (!qrcode) {
+      return reply.code(400).send({ ok: false, error: 'Missing qrcode parameter' });
+    }
+    try {
+      const ilink = options.ilinkClient ?? new IlinkClient();
+      const st = await ilink.getQrCodeStatus(qrcode);
+      if (st.status === 'confirmed' && st.bot_token && st.ilink_user_id) {
+        await options.secretStore.set(
+          'wechat_ilink_credentials',
+          JSON.stringify({
+            botToken: st.bot_token,
+            baseUrl: st.baseurl || 'https://ilinkai.weixin.qq.com',
+            ilinkBotId: st.ilink_bot_id || '',
+            ilinkUserId: st.ilink_user_id,
+          }),
+        );
+        return {
+          ok: true,
+          status: 'confirmed',
+          saved: true,
+          ilinkUserId: st.ilink_user_id,
+        };
+      }
+      return { ok: true, status: st.status };
+    } catch (err) {
+      return reply.code(502).send({
+        ok: false,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  });
+
+  app.get<{ Querystring: { refresh?: string } }>('/api/wxmemsync/status', async (req) => {
+    return getCachedWxMemSyncHealth(req.query?.refresh === '1', true);
+  });
+
+  app.post('/api/wxmemsync/sync', async (_req, reply) => {
+    try {
+      const result = await options.wxMemSyncClient.triggerSync();
+      wxMemSyncCache = null;
+      void refreshWxMemSync();
+      return { ok: true, result };
+    } catch (err) {
+      return reply.code(502).send({
+        ok: false,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  });
+
+  app.get<{ Querystring: { q?: string } }>('/api/wxmemsync/search', async (req, reply) => {
+    const q = typeof req.query?.q === 'string' ? req.query.q.trim() : '';
+    if (!q) {
+      return { ok: true, query: '', results: [] };
+    }
+    try {
+      const results = await options.wxMemSyncClient.search(q);
+      return { ok: true, query: q, results };
+    } catch (err) {
+      return reply.code(502).send({
+        ok: false,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  });
+
   app.get('/api/automations', async () => {
     return { jobs: options.automationScheduler.listJobs() };
   });
@@ -449,9 +727,34 @@ export function createControlApiServer(options: ControlApiOptions): FastifyInsta
     return { logs: [...recentLogs].reverse() };
   });
 
+  app.get<{ Querystring: { lines?: string } }>('/api/logs/disk', async (req) => {
+    const requested = Number(req.query?.lines ?? 200);
+    const maxLines = Number.isFinite(requested) ? Math.min(500, Math.max(10, Math.trunc(requested))) : 200;
+    const logPath = path.join(options.paths.logsDir, 'server.log');
+    if (!fs.existsSync(logPath)) {
+      return { path: logPath, lines: [] };
+    }
+    const stat = fs.statSync(logPath);
+    const readBytes = Math.min(stat.size, 65_536);
+    const startOffset = Math.max(0, stat.size - readBytes);
+    const buf = Buffer.alloc(readBytes);
+    const fd = fs.openSync(logPath, 'r');
+    try {
+      fs.readSync(fd, buf, 0, readBytes, startOffset);
+    } finally {
+      fs.closeSync(fd);
+    }
+    const rawLines = buf
+      .toString('utf8')
+      .split(/\r?\n/)
+      .filter((line) => line.length > 0);
+    const tail = startOffset > 0 && rawLines.length > 1 ? rawLines.slice(1) : rawLines;
+    return { path: logPath, lines: tail.slice(-maxLines) };
+  });
+
   app.get('/api/settings', async () => {
     const secretKeys = await options.secretStore.listKeys();
-    const wxMemSync = await options.wxMemSyncClient.health();
+    const wxMemSync = await getCachedWxMemSyncHealth(false, true);
     return {
       settings: options.settings,
       paths: options.paths,
@@ -463,19 +766,45 @@ export function createControlApiServer(options: ControlApiOptions): FastifyInsta
   app.patch<{
     Body: { intakePaused?: boolean; maintenanceMode?: boolean };
   }>('/api/settings', async (req) => {
+    const syncTasks: Array<Promise<boolean>> = [];
     if (typeof req.body?.intakePaused === 'boolean') {
       options.settings.intakePaused = req.body.intakePaused;
+      syncTasks.push(
+        fetch(`${options.settings.supervisorUrl}/mode/pause`, {
+          method: 'POST',
+          headers: { ...buildSupervisorHeaders(true), 'x-maushub-source': 'control-api' },
+          body: JSON.stringify({ paused: options.settings.intakePaused }),
+          signal: AbortSignal.timeout(1500),
+        })
+          .then((r) => r.ok)
+          .catch(() => false),
+      );
     }
     if (typeof req.body?.maintenanceMode === 'boolean') {
       options.settings.maintenanceMode = req.body.maintenanceMode;
+      syncTasks.push(
+        fetch(`${options.settings.supervisorUrl}/mode/maintenance`, {
+          method: 'POST',
+          headers: { ...buildSupervisorHeaders(true), 'x-maushub-source': 'control-api' },
+          body: JSON.stringify({ enabled: options.settings.maintenanceMode }),
+          signal: AbortSignal.timeout(1500),
+        })
+          .then((r) => r.ok)
+          .catch(() => false),
+      );
     }
-    return { settings: options.settings };
+    const results = await Promise.all(syncTasks);
+    supervisorCache = null;
+    return {
+      settings: options.settings,
+      supervisorSynced: results.length > 0 ? results.every(Boolean) : true,
+    };
   });
 
   app.get('/api/services', async () => {
     try {
       const res = await fetch(`${options.settings.supervisorUrl}/status`, {
-        signal: AbortSignal.timeout(2000),
+        signal: AbortSignal.timeout(1500),
       });
       if (!res.ok) return { supervisorOnline: false, services: [] };
       const data = (await res.json()) as Record<string, unknown>;
@@ -495,8 +824,13 @@ export function createControlApiServer(options: ControlApiOptions): FastifyInsta
       try {
         const res = await fetch(
           `${options.settings.supervisorUrl}/services/${encodeURIComponent(name)}/${action}`,
-          { method: 'POST', signal: AbortSignal.timeout(5000) },
+          {
+            method: 'POST',
+            headers: buildSupervisorHeaders(false),
+            signal: AbortSignal.timeout(5000),
+          },
         );
+        supervisorCache = null;
         const body = await res.json().catch(() => ({}));
         return reply.code(res.status).send(body);
       } catch {
@@ -626,6 +960,7 @@ export function createControlApiServer(options: ControlApiOptions): FastifyInsta
   // Serve built React Dashboard if present
   const distDir = options.dashboardDistDir;
   if (distDir && fs.existsSync(path.join(distDir, 'index.html'))) {
+    const assetCache = new Map<string, { raw: Buffer; gz: Buffer; mtimeMs: number }>();
     app.get('/*', async (req, reply) => {
       if (req.url.startsWith('/api/') || req.url.startsWith('/media/')) {
         return reply.code(404).send({ error: 'Not found' });
@@ -639,9 +974,30 @@ export function createControlApiServer(options: ControlApiOptions): FastifyInsta
         fs.statSync(candidate).isFile()
           ? candidate
           : path.join(distDir, 'index.html');
+
       const ext = path.extname(fileToSend).toLowerCase();
       reply.type(MIME_BY_EXT[ext] ?? 'application/octet-stream');
-      return fs.readFileSync(fileToSend);
+      const isHashedAsset = fileToSend.includes(`${path.sep}assets${path.sep}`);
+      reply.header(
+        'Cache-Control',
+        isHashedAsset ? 'public, max-age=31536000, immutable' : 'no-cache',
+      );
+
+      const mtimeMs = fs.statSync(fileToSend).mtimeMs;
+      let entry = assetCache.get(fileToSend);
+      if (!entry || entry.mtimeMs !== mtimeMs) {
+        const raw = fs.readFileSync(fileToSend);
+        entry = { raw, gz: gzipSync(raw), mtimeMs };
+        assetCache.set(fileToSend, entry);
+      }
+
+      const acceptEnc = String(req.headers['accept-encoding'] ?? '');
+      if (acceptEnc.includes('gzip') && entry.raw.length > 512) {
+        reply.header('Content-Encoding', 'gzip');
+        reply.header('Vary', 'Accept-Encoding');
+        return entry.gz;
+      }
+      return entry.raw;
     });
   }
 

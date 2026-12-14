@@ -1,4 +1,4 @@
-import { spawnSync } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 
@@ -31,6 +31,8 @@ export class MemorySecretStore implements SecretStore {
 
 export class DpapiSecretStore implements SecretStore {
   private readonly filePath: string;
+  private readonly cache = new Map<string, { value: string | null; mtimeMs: number }>();
+  private readonly inFlight = new Map<string, Promise<string | null>>();
 
   constructor(filePath: string) {
     this.filePath = filePath;
@@ -50,7 +52,7 @@ export class DpapiSecretStore implements SecretStore {
     fs.renameSync(tmp, this.filePath);
   }
 
-  private runDpapi(mode: 'protect' | 'unprotect', payload: string): string {
+  private runDpapiAsync(mode: 'protect' | 'unprotect', payload: string): Promise<string> {
     const script =
       mode === 'protect'
         ? [
@@ -68,32 +70,81 @@ export class DpapiSecretStore implements SecretStore {
             '[Console]::Out.Write([System.Text.Encoding]::UTF8.GetString($dec))',
           ].join('; ');
 
-    const res = spawnSync(
-      'powershell.exe',
-      ['-NoProfile', '-NonInteractive', '-Command', script],
-      {
-        input: payload,
-        encoding: 'utf8',
-        windowsHide: true,
-      },
-    );
-    if (res.status !== 0) {
-      throw new Error(`DPAPI ${mode} failed: ${res.stderr || `exit ${res.status}`}`);
-    }
-    return res.stdout;
+    return new Promise<string>((resolve, reject) => {
+      const child = spawn(
+        'powershell.exe',
+        ['-NoProfile', '-NonInteractive', '-Command', script],
+        {
+          stdio: ['pipe', 'pipe', 'pipe'],
+          windowsHide: true,
+        },
+      );
+      let stdout = '';
+      let stderr = '';
+      child.stdout.setEncoding('utf8');
+      child.stderr.setEncoding('utf8');
+      child.stdout.on('data', (chunk: string) => {
+        stdout += chunk;
+      });
+      child.stderr.on('data', (chunk: string) => {
+        stderr += chunk;
+      });
+      child.on('error', (err) => {
+        reject(new Error(`DPAPI ${mode} failed: ${err.message}`));
+      });
+      child.on('close', (code) => {
+        if (code !== 0) {
+          reject(new Error(`DPAPI ${mode} failed: ${stderr || `exit ${code}`}`));
+          return;
+        }
+        resolve(stdout);
+      });
+      child.stdin.end(payload, 'utf8');
+    });
   }
 
   async get(key: string): Promise<string | null> {
-    const map = this.readMap();
-    const cipher = map[key];
-    if (!cipher) return null;
-    return this.runDpapi('unprotect', cipher);
+    if (!fs.existsSync(this.filePath)) {
+      this.cache.delete(key);
+      return null;
+    }
+    const mtimeMs = fs.statSync(this.filePath).mtimeMs;
+    const cached = this.cache.get(key);
+    if (cached && cached.mtimeMs === mtimeMs) {
+      return cached.value;
+    }
+
+    const flightKey = `${key}:${mtimeMs}`;
+    const existingFlight = this.inFlight.get(flightKey);
+    if (existingFlight) {
+      return existingFlight;
+    }
+
+    const promise = (async (): Promise<string | null> => {
+      const map = this.readMap();
+      const cipher = map[key];
+      if (!cipher) {
+        this.cache.set(key, { value: null, mtimeMs });
+        return null;
+      }
+      const plain = await this.runDpapiAsync('unprotect', cipher);
+      this.cache.set(key, { value: plain, mtimeMs });
+      return plain;
+    })().finally(() => {
+      this.inFlight.delete(flightKey);
+    });
+
+    this.inFlight.set(flightKey, promise);
+    return promise;
   }
 
   async set(key: string, value: string): Promise<void> {
     const map = this.readMap();
-    map[key] = this.runDpapi('protect', value);
+    map[key] = await this.runDpapiAsync('protect', value);
     this.writeMap(map);
+    const mtimeMs = fs.statSync(this.filePath).mtimeMs;
+    this.cache.clear();
+    this.cache.set(key, { value, mtimeMs });
   }
 
   async delete(key: string): Promise<boolean> {
@@ -101,6 +152,11 @@ export class DpapiSecretStore implements SecretStore {
     if (!(key in map)) return false;
     delete map[key];
     this.writeMap(map);
+    const mtimeMs = fs.existsSync(this.filePath) ? fs.statSync(this.filePath).mtimeMs : 0;
+    this.cache.clear();
+    if (mtimeMs > 0) {
+      this.cache.set(key, { value: null, mtimeMs });
+    }
     return true;
   }
 

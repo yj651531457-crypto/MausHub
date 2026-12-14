@@ -10,7 +10,9 @@ import {
   type CompletionEvidence,
   type ExecutionEvent,
   type ExecutionReceipt,
+  type HealthCheckOptions,
   type HealthStatus,
+  type LaunchWindowResult,
   type NativeSession,
   type RecoveryResult,
   type SessionRequest,
@@ -98,6 +100,7 @@ export class MusePlaywrightAdapter implements AgentAdapter {
   public readonly id = 'muse';
   private context: PlaywrightContextLike | null = null;
   private page: PlaywrightPageLike | null = null;
+  private currentHeadless: boolean | null = null;
   private readonly seenProactiveIds = new Set<string>();
   private proactiveInitialized = false;
   private readonly activeRuns = new Map<
@@ -126,7 +129,7 @@ export class MusePlaywrightAdapter implements AgentAdapter {
     };
   }
 
-  private async ensurePage(): Promise<PlaywrightPageLike> {
+  private async ensurePage(opts?: { headless?: boolean }): Promise<PlaywrightPageLike> {
     if (this.options.pageProvider) {
       return this.options.pageProvider();
     }
@@ -135,9 +138,10 @@ export class MusePlaywrightAdapter implements AgentAdapter {
       fs.mkdirSync(this.options.profileDir, { recursive: true });
       const pw = loadPlaywrightCore();
       const executablePath = findBrowserExecutable(pw);
+      const wantHeadless = opts?.headless ?? this.options.headless ?? true;
       const launchOpts: Record<string, unknown> = {
         executablePath,
-        headless: this.options.headless ?? true,
+        headless: wantHeadless,
         viewport: { width: 1280, height: 900 },
         args: [
           '--disable-blink-features=AutomationControlled',
@@ -152,9 +156,11 @@ export class MusePlaywrightAdapter implements AgentAdapter {
         };
       }
       this.context = await pw.chromium.launchPersistentContext(this.options.profileDir, launchOpts);
+      this.currentHeadless = wantHeadless;
       this.context.on('close', () => {
         this.context = null;
         this.page = null;
+        this.currentHeadless = null;
       });
     }
 
@@ -293,24 +299,29 @@ export class MusePlaywrightAdapter implements AgentAdapter {
     }, buttonText);
   }
 
-  async health(): Promise<HealthStatus> {
-    if (!this.page || this.page.isClosed()) {
+  async health(options?: HealthCheckOptions): Promise<HealthStatus> {
+    if ((!this.page || this.page.isClosed()) && !options?.forceLaunch) {
       const hasProfile = fs.existsSync(this.options.profileDir);
       return {
         platformId: this.id,
         ok: hasProfile,
         authenticated: hasProfile,
-        reason: hasProfile ? 'Ready (lazy browser profile)' : 'Profile not initialized',
+        reason: hasProfile
+          ? '休眠待命（本地配置就绪，点“立即探测”可实测登录）'
+          : '本地浏览器配置未初始化',
         checkedAt: new Date().toISOString(),
       };
     }
     try {
-      const snap = await this.inspectPage(this.page, 3);
+      const page = !this.page || this.page.isClosed() ? await this.ensurePage() : this.page;
+      const snap = await this.inspectPage(page, 3);
       return {
         platformId: this.id,
         ok: snap.loggedIn,
         authenticated: snap.loggedIn,
-        reason: snap.loggedIn ? undefined : 'Muse login expired or composer not found',
+        reason: snap.loggedIn
+          ? '浏览器已连接，登录态正常'
+          : 'Muse 未登录或登录已过期，需要重新登录',
         checkedAt: new Date().toISOString(),
       };
     } catch (err) {
@@ -639,9 +650,37 @@ export class MusePlaywrightAdapter implements AgentAdapter {
     };
   }
 
+  async openVisibleWindow(): Promise<LaunchWindowResult> {
+    if (this.activeRuns.size > 0) {
+      return {
+        ok: false,
+        message: 'Muse 当前有任务正在执行，请等待完成或取消后再打开可视化窗口',
+      };
+    }
+    if (this.context && this.currentHeadless === false && this.page && !this.page.isClosed()) {
+      await this.page.bringToFront?.().catch(() => {});
+      return {
+        ok: true,
+        url: this.page.url(),
+        message: '已将 Muse 浏览器窗口前置显示',
+      };
+    }
+    if (this.context && this.currentHeadless !== false) {
+      await this.close();
+    }
+    const page = await this.ensurePage({ headless: false });
+    await page.bringToFront?.().catch(() => {});
+    return {
+      ok: true,
+      url: page.url(),
+      message: '已拉起 Muse 可视化浏览器窗口（关闭窗口后自动恢复后台模式）',
+    };
+  }
+
   async close(): Promise<void> {
     await this.context?.close().catch(() => {});
     this.context = null;
     this.page = null;
+    this.currentHeadless = null;
   }
 }

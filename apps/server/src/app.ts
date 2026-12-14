@@ -52,6 +52,7 @@ export interface LocalFileConfig {
   proxyUrl?: string;
   proxyBypass?: string;
   workbuddyCdpUrl?: string;
+  workbuddyExePath?: string;
   wxMemSyncUrl?: string;
   supervisorUrl?: string;
   headless?: boolean;
@@ -169,6 +170,7 @@ export function createMausHubRuntime(config: MausHubRuntimeConfig = {}): MausHub
       ? new WorkBuddyCdpAdapter({
           cdpUrl: workbuddyCdpUrl,
           mediaDir: paths.mediaDir,
+          workbuddyExePath: localCfg.workbuddyExePath,
         })
       : new WorkBuddyStubAdapter();
 
@@ -235,6 +237,7 @@ export function createMausHubRuntime(config: MausHubRuntimeConfig = {}): MausHub
       logger,
       ownerId: wechatOwnerId,
       channelId: localCfg.wechatChannelId ?? 'wx-main',
+      mediaDir: paths.mediaDir,
       getCredentials: async (): Promise<IlinkCredentials | null> => {
         const raw = await secretStore.get('wechat_ilink_credentials');
         if (!raw) return null;
@@ -304,6 +307,7 @@ export function createMausHubRuntime(config: MausHubRuntimeConfig = {}): MausHub
     wechatBridge,
     wechatOwnerId,
     wechatLiveRunner,
+    ilinkClient,
     ombReader,
     eventBus,
     settings,

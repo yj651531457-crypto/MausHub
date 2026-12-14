@@ -190,25 +190,31 @@ export class MausHubSupervisor {
 
     this.app.post<{ Body: { enabled: boolean } }>('/mode/maintenance', async (req) => {
       this.maintenanceMode = Boolean(req.body?.enabled);
-      const headers: Record<string, string> = { 'content-type': 'application/json' };
-      if (this.controlToken) headers.authorization = `Bearer ${this.controlToken}`;
-      await fetch(`${this.controlUrl}/api/settings`, {
-        method: 'PATCH',
-        headers,
-        body: JSON.stringify({ maintenanceMode: this.maintenanceMode }),
-      }).catch(() => {});
+      if (req.headers['x-maushub-source'] !== 'control-api') {
+        const headers: Record<string, string> = { 'content-type': 'application/json' };
+        if (this.controlToken) headers.authorization = `Bearer ${this.controlToken}`;
+        await fetch(`${this.controlUrl}/api/settings`, {
+          method: 'PATCH',
+          headers,
+          body: JSON.stringify({ maintenanceMode: this.maintenanceMode }),
+          signal: AbortSignal.timeout(1500),
+        }).catch(() => {});
+      }
       return { ok: true, maintenanceMode: this.maintenanceMode };
     });
 
     this.app.post<{ Body: { paused: boolean } }>('/mode/pause', async (req) => {
       this.intakePaused = Boolean(req.body?.paused);
-      const headers: Record<string, string> = { 'content-type': 'application/json' };
-      if (this.controlToken) headers.authorization = `Bearer ${this.controlToken}`;
-      await fetch(`${this.controlUrl}/api/settings`, {
-        method: 'PATCH',
-        headers,
-        body: JSON.stringify({ intakePaused: this.intakePaused }),
-      }).catch(() => {});
+      if (req.headers['x-maushub-source'] !== 'control-api') {
+        const headers: Record<string, string> = { 'content-type': 'application/json' };
+        if (this.controlToken) headers.authorization = `Bearer ${this.controlToken}`;
+        await fetch(`${this.controlUrl}/api/settings`, {
+          method: 'PATCH',
+          headers,
+          body: JSON.stringify({ intakePaused: this.intakePaused }),
+          signal: AbortSignal.timeout(1500),
+        }).catch(() => {});
+      }
       return { ok: true, intakePaused: this.intakePaused };
     });
   }

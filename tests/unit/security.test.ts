@@ -1,8 +1,10 @@
 import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import {
+  DpapiSecretStore,
   MemorySecretStore,
   redactSecrets,
   redactString,
@@ -47,5 +49,25 @@ describe('Security Baseline (P0-01)', () => {
       encoding: 'utf8',
     });
     expect(out).toContain('0 secrets found');
+  });
+
+  it('DpapiSecretStore caches reads across mtime and invalidates on set/delete', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'maushub-dpapi-'));
+    try {
+      const secretsFile = path.join(tmpDir, 'secrets.dpapi.json');
+      const store = new DpapiSecretStore(secretsFile);
+      await store.set('demo_key', 'demo_secret_123');
+      expect(await store.get('demo_key')).toBe('demo_secret_123');
+
+      // Second read should hit mtime cache instantaneously
+      const t0 = Date.now();
+      expect(await store.get('demo_key')).toBe('demo_secret_123');
+      expect(Date.now() - t0).toBeLessThan(100);
+
+      expect(await store.delete('demo_key')).toBe(true);
+      expect(await store.get('demo_key')).toBeNull();
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 });

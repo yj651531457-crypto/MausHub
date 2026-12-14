@@ -342,6 +342,28 @@ export class WeChatBridgeCore {
     });
   }
 
+  hasDueOutbox(nowDate = new Date()): boolean {
+    const nowIso = nowDate.toISOString();
+    const row = this.options.database.db
+      .select({ id: wechatOutbox.id })
+      .from(wechatOutbox)
+      .where(
+        or(
+          and(
+            eq(wechatOutbox.status, 'pending'),
+            or(isNull(wechatOutbox.nextRetryAt), lte(wechatOutbox.nextRetryAt, nowIso)),
+          ),
+          and(
+            eq(wechatOutbox.status, 'sending'),
+            lte(wechatOutbox.leaseExpiresAt, nowIso),
+          ),
+        ),
+      )
+      .limit(1)
+      .get();
+    return Boolean(row);
+  }
+
   claimOutboxBatch(
     workerId: string,
     nowDate = new Date(),

@@ -36,6 +36,16 @@ export interface AgentCapabilities {
   models: string[];
 }
 
+export interface HealthCheckOptions {
+  forceLaunch?: boolean;
+}
+
+export interface LaunchWindowResult {
+  ok: boolean;
+  url?: string;
+  message: string;
+}
+
 export interface HealthStatus {
   platformId: string;
   ok: boolean;
@@ -108,7 +118,8 @@ export type RecoveryResult =
 export interface AgentAdapter {
   id: string;
   capabilities(): AgentCapabilities;
-  health(): Promise<HealthStatus>;
+  health(options?: HealthCheckOptions): Promise<HealthStatus>;
+  openVisibleWindow?(): Promise<LaunchWindowResult>;
   createSession(request: SessionRequest): Promise<z.infer<typeof NativeSessionSchema>>;
   resumeSession(session: z.infer<typeof NativeSessionSchema>): Promise<void>;
   submit(task: AgentTask): Promise<ExecutionReceipt>;
