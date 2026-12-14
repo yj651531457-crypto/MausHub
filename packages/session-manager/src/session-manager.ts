@@ -85,6 +85,139 @@ export class SessionManager {
     }
   }
 
+  ensureBindingRecord(
+    platformId: string,
+    identity: OmbSessionIdentity,
+  ): SessionBinding {
+    const bindingKey = buildBindingKey({
+      platformId,
+      botId: identity.botId,
+      threadId: identity.threadId,
+      sessionType: identity.sessionType,
+      groupId: identity.groupId,
+      delegationTaskId: identity.delegationTaskId,
+    });
+
+    const now = new Date().toISOString();
+    return this.database.transaction(() => {
+      const existing = this.database.db
+        .select()
+        .from(sessionBindings)
+        .where(and(eq(sessionBindings.bindingKey, bindingKey), eq(sessionBindings.isActive, 1)))
+        .get();
+
+      if (existing) {
+        return mapBindingRow(existing);
+      }
+
+      const id = `bind_${randomUUID()}`;
+      const generation = identity.generation || 1;
+      this.database.db
+        .insert(sessionBindings)
+        .values({
+          id,
+          bindingKey,
+          platformId,
+          botId: identity.botId,
+          threadId: identity.threadId,
+          sessionType: identity.sessionType,
+          groupId: identity.groupId ?? null,
+          delegationSource: identity.delegationSource ?? null,
+          generation,
+          isActive: 1,
+          accountId: null,
+          nativeSessionId: null,
+          pageOrWindowId: null,
+          activeTaskId: null,
+          createdAt: now,
+          updatedAt: now,
+        })
+        .run();
+
+      const inserted = this.database.db
+        .select()
+        .from(sessionBindings)
+        .where(eq(sessionBindings.id, id))
+        .get()!;
+      return mapBindingRow(inserted);
+    });
+  }
+
+  async activateNativeSession(
+    bindingId: string,
+    adapter: AgentAdapter,
+  ): Promise<SessionBinding> {
+    const current = this.getBinding(bindingId);
+    if (!current) {
+      throw new MausHubError({
+        category: 'INTERNAL_ERROR',
+        component: 'SessionManager',
+        message: `Session binding ${bindingId} not found`,
+      });
+    }
+
+    return this.withBindingLock(current.bindingKey, async () => {
+      let binding = this.getBinding(bindingId) ?? current;
+      if (!binding.nativeSession) {
+        const native = await adapter.createSession({
+          bindingKey: binding.bindingKey,
+          generation: binding.generation,
+        });
+        const updatedAt = new Date().toISOString();
+        this.database.db
+          .update(sessionBindings)
+          .set({
+            accountId: native.accountId,
+            nativeSessionId: native.nativeSessionId,
+            pageOrWindowId: native.pageOrWindowId ?? null,
+            updatedAt,
+          })
+          .where(and(eq(sessionBindings.id, binding.id), eq(sessionBindings.generation, binding.generation)))
+          .run();
+
+        binding = {
+          ...binding,
+          nativeSession: native,
+          updatedAt,
+        };
+
+        this.eventBus?.emit({
+          type: 'session.bound',
+          bindingId: binding.id,
+          bindingKey: binding.bindingKey,
+          platformId: binding.platformId,
+          generation: binding.generation,
+          at: updatedAt,
+        });
+      } else {
+        await adapter.resumeSession(binding.nativeSession);
+      }
+
+      return binding;
+    });
+  }
+
+  updateNativeSession(
+    bindingId: string,
+    generation: number,
+    patch: { nativeSessionId?: string; pageOrWindowId?: string },
+  ): void {
+    const setObj: Record<string, unknown> = {
+      updatedAt: new Date().toISOString(),
+    };
+    if (patch.nativeSessionId !== undefined) {
+      setObj.nativeSessionId = patch.nativeSessionId;
+    }
+    if (patch.pageOrWindowId !== undefined) {
+      setObj.pageOrWindowId = patch.pageOrWindowId;
+    }
+    this.database.db
+      .update(sessionBindings)
+      .set(setObj)
+      .where(and(eq(sessionBindings.id, bindingId), eq(sessionBindings.generation, generation)))
+      .run();
+  }
+
   async resolveOrBindSession(
     platformId: string,
     identity: OmbSessionIdentity,

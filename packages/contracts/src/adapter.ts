@@ -10,6 +10,9 @@ export const PlatformIdSchema = z.string().min(1);
 export type PlatformId = z.infer<typeof PlatformIdSchema>;
 
 export const CompletionEvidenceSchema = z.object({
+  taskId: z.string().optional(),
+  nativeSessionId: z.string().optional(),
+  observedSessionId: z.string().optional(),
   nativeSessionMatches: z.boolean(),
   turnPromptAccepted: z.boolean(),
   newReplyNodeDetected: z.boolean(),

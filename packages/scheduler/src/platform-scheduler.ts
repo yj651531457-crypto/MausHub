@@ -104,10 +104,9 @@ export class PlatformScheduler {
       };
     }
 
-    const binding = await this.sessionManager.resolveOrBindSession(
+    const binding = this.sessionManager.ensureBindingRecord(
       resolved.platformId,
       req.identity,
-      resolved.adapter,
     );
 
     const now = new Date().toISOString();
@@ -254,12 +253,12 @@ export class PlatformScheduler {
     }
 
     try {
-      const binding = this.sessionManager.getBinding(task.bindingId);
-      if (!binding || !binding.nativeSession) {
+      const binding = await this.sessionManager.activateNativeSession(task.bindingId, adapter);
+      if (!binding.nativeSession) {
         throw new MausHubError({
           category: 'INTERNAL_ERROR',
           component: 'PlatformScheduler',
-          message: `Session binding ${task.bindingId} missing native session`,
+          message: `Session binding ${task.bindingId} missing native session after activation`,
         });
       }
 
@@ -282,6 +281,12 @@ export class PlatformScheduler {
         attachments: task.attachments,
         nativeSession: binding.nativeSession,
       });
+
+      if (receipt.nativeSessionId && receipt.nativeSessionId !== binding.nativeSession.nativeSessionId) {
+        this.sessionManager.updateNativeSession(binding.id, binding.generation, {
+          nativeSessionId: receipt.nativeSessionId,
+        });
+      }
 
       this.stateMachine.saveReceipt(task.id, JSON.stringify(receipt));
 
@@ -407,7 +412,10 @@ export class PlatformScheduler {
           });
         }
 
-        const check = this.verifier.verify(platformId, event.evidence);
+        const check = this.verifier.verify(platformId, event.evidence, {
+          expectedTaskId: taskId,
+          expectedNativeSessionId: receipt.nativeSessionId,
+        });
         if (!check.ok) {
           const reason = `Completion evidence incomplete: ${check.missingCriteria.join(', ')}`;
           this.createPendingConfirmation(taskId, 'uncertain_completion', reason, {
@@ -512,7 +520,7 @@ export class PlatformScheduler {
       .run();
   }
 
-  async cancelTask(taskId: string): Promise<TaskRecord> {
+  async cancelTask(taskId: string, reason = 'Cancelled by user or control API'): Promise<TaskRecord> {
     const task = this.stateMachine.getTask(taskId);
     if (!task) {
       throw new MausHubError({
@@ -531,12 +539,87 @@ export class PlatformScheduler {
       }
     }
 
+    this.database.db
+      .update(platformQueue)
+      .set({ state: 'done' })
+      .where(eq(platformQueue.taskId, taskId))
+      .run();
+
     const cancelled = this.stateMachine.transition(taskId, 'Cancelled', {
-      reason: 'Cancelled by user or control API',
+      reason,
       errorCategory: 'CANCELLED',
     });
     this.notifyWaiters(cancelled);
+    this.pumpPlatform(task.platformId);
     return cancelled;
+  }
+
+  resolveWaitingApproval(
+    taskId: string,
+    decision: 'approved' | 'rejected',
+    note?: string,
+  ): TaskRecord {
+    const task = this.stateMachine.getTask(taskId);
+    if (!task) {
+      throw new MausHubError({
+        category: 'INTERNAL_ERROR',
+        component: 'PlatformScheduler',
+        message: `Task not found: ${taskId}`,
+      });
+    }
+    if (task.status !== 'WaitingApproval') {
+      return task;
+    }
+
+    if (decision === 'rejected') {
+      this.database.db
+        .update(platformQueue)
+        .set({ state: 'done' })
+        .where(eq(platformQueue.taskId, taskId))
+        .run();
+
+      const cancelled = this.stateMachine.transition(taskId, 'Cancelled', {
+        reason: note ? `Rejected: ${note}` : 'Rejected by operator',
+        errorCategory: 'CANCELLED',
+      });
+      this.notifyWaiters(cancelled);
+      this.pumpPlatform(task.platformId);
+      return cancelled;
+    }
+
+    const now = new Date().toISOString();
+    const resumed = this.database.transaction(() => {
+      const queued = this.stateMachine.transition(taskId, 'Queued', {
+        reason: note ? `Approved: ${note}` : 'Approved by operator',
+      });
+      const existingQueue = this.database.db
+        .select()
+        .from(platformQueue)
+        .where(eq(platformQueue.taskId, taskId))
+        .get();
+      if (existingQueue) {
+        this.database.db
+          .update(platformQueue)
+          .set({ state: 'queued', leasedAt: null })
+          .where(eq(platformQueue.taskId, taskId))
+          .run();
+      } else {
+        this.database.db
+          .insert(platformQueue)
+          .values({
+            taskId,
+            platformId: task.platformId,
+            state: 'queued',
+            leasedAt: null,
+            createdAt: now,
+          })
+          .run();
+      }
+      return queued;
+    });
+
+    this.pumpPlatform(task.platformId);
+    return resumed;
   }
 
   async recoverOnStartup(): Promise<{

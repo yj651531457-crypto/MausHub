@@ -7,6 +7,7 @@ import type {
   OmbAuthoritativeMessage,
   OmbContextReader,
   OmbThreadContext,
+  OmbThreadContextOptions,
 } from '@maushub/context-router';
 
 export interface OmbCompatibilityCheck {
@@ -112,7 +113,7 @@ export class OmbDataReader implements OmbContextReader {
     };
   }
 
-  getThreadContext(threadId: string): OmbThreadContext | null {
+  getThreadContext(threadId: string, opts?: OmbThreadContextOptions): OmbThreadContext | null {
     let regDb: DatabaseSync | null = null;
     let msgDb: DatabaseSync | null = null;
     let rtDb: DatabaseSync | null = null;
@@ -130,30 +131,67 @@ export class OmbDataReader implements OmbContextReader {
       let activeAssignment: OmbAssignmentContext | null = null;
       rtDb = this.openReadOnly('runtime.db');
       if (rtDb) {
+        const colRows = rtDb
+          .prepare('PRAGMA table_info(assignments)')
+          .all() as Array<{ name: string }>;
+        const colSet = new Set(colRows.map((c) => c.name));
+        const hasFinishedAt = colSet.has('finished_at');
+
+        const conditions = [
+          'assignee_thread_id = ?',
+          `LOWER(status) NOT IN ('completed', 'done', 'succeeded', 'failed', 'error', 'cancelled', 'canceled', 'aborted', 'expired', 'closed', 'rejected', 'timeout')`,
+        ];
+        const params: string[] = [threadId];
+        if (hasFinishedAt) {
+          conditions.push('finished_at IS NULL');
+        }
+        if (opts?.botId) {
+          conditions.push('assignee_bot_id = ?');
+          params.push(opts.botId);
+        }
+
+        const selectCols = hasFinishedAt
+          ? 'id, status, requester_thread_id, assignee_bot_id, assignee_thread_id, created_at, finished_at, json'
+          : 'id, status, requester_thread_id, assignee_bot_id, assignee_thread_id, created_at, json';
+
         const assignRow = rtDb
           .prepare(
-            `SELECT id, status, requester_thread_id, assignee_bot_id, assignee_thread_id, json
+            `SELECT ${selectCols}
              FROM assignments
-             WHERE assignee_thread_id = ?
+             WHERE ${conditions.join(' AND ')}
              ORDER BY created_at DESC
              LIMIT 1`,
           )
-          .get(threadId) as
+          .get(...params) as
           | {
               id: string;
               status: string;
               requester_thread_id: string | null;
               assignee_bot_id: string;
               assignee_thread_id: string;
+              created_at?: number;
+              finished_at?: number | null;
               json: string;
             }
           | undefined;
 
         if (assignRow) {
           let brief: string | null = null;
+          let roomRequestId: string | null = null;
+          let turnId: string | null = null;
           try {
-            const parsed = JSON.parse(assignRow.json) as { brief?: unknown };
+            const parsed = JSON.parse(assignRow.json) as {
+              brief?: unknown;
+              roomRequestId?: unknown;
+              room_request_id?: unknown;
+              turnId?: unknown;
+              turn_id?: unknown;
+            };
             if (typeof parsed.brief === 'string') brief = parsed.brief;
+            if (typeof parsed.roomRequestId === 'string') roomRequestId = parsed.roomRequestId;
+            else if (typeof parsed.room_request_id === 'string') roomRequestId = parsed.room_request_id;
+            if (typeof parsed.turnId === 'string') turnId = parsed.turnId;
+            else if (typeof parsed.turn_id === 'string') turnId = parsed.turn_id;
           } catch {
             // ignore malformed json
           }
@@ -164,6 +202,10 @@ export class OmbDataReader implements OmbContextReader {
             assigneeBotId: assignRow.assignee_bot_id,
             assigneeThreadId: assignRow.assignee_thread_id,
             brief,
+            roomRequestId,
+            turnId,
+            createdAt: assignRow.created_at,
+            finishedAt: assignRow.finished_at ?? null,
           };
         }
       }

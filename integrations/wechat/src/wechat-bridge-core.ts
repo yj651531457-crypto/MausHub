@@ -29,6 +29,7 @@ export interface WeChatSendRequest {
   text: string;
   attachments: TaskAttachment[];
   dedupKey: string;
+  clientId: string;
 }
 
 export type WeChatSenderFn = (req: WeChatSendRequest) => Promise<void>;
@@ -42,20 +43,77 @@ export interface WeChatBridgeCoreOptions {
 
 export class WeChatBridgeCore {
   public readonly autoAppendPushContext: boolean;
+  private flushing = false;
 
   constructor(private readonly options: WeChatBridgeCoreOptions) {
     this.autoAppendPushContext = options.autoAppendPushContext ?? false;
   }
 
-  getChannelState(channelId: string): { cursor: string; threadGeneration: number } {
+  getChannelState(channelId: string): {
+    cursor: string;
+    threadGeneration: number;
+    ombThreadId: string | null;
+    contextToken: string | null;
+  } {
     const row = this.options.database.db
       .select()
       .from(wechatCursors)
       .where(eq(wechatCursors.channelId, channelId))
       .get();
     return row
-      ? { cursor: row.cursor, threadGeneration: row.threadGeneration }
-      : { cursor: '0', threadGeneration: 1 };
+      ? {
+          cursor: row.cursor,
+          threadGeneration: row.threadGeneration,
+          ombThreadId: row.ombThreadId ?? null,
+          contextToken: row.contextToken ?? null,
+        }
+      : { cursor: '0', threadGeneration: 1, ombThreadId: null, contextToken: null };
+  }
+
+  updateChannelState(
+    channelId: string,
+    patch: {
+      cursor?: string;
+      threadGeneration?: number;
+      ombThreadId?: string | null;
+      contextToken?: string | null;
+    },
+  ): void {
+    const now = new Date().toISOString();
+    this.options.database.transaction(() => {
+      const existing = this.options.database.db
+        .select()
+        .from(wechatCursors)
+        .where(eq(wechatCursors.channelId, channelId))
+        .get();
+
+      if (!existing) {
+        this.options.database.db
+          .insert(wechatCursors)
+          .values({
+            channelId,
+            cursor: patch.cursor ?? '0',
+            threadGeneration: patch.threadGeneration ?? 1,
+            ombThreadId: patch.ombThreadId ?? null,
+            contextToken: patch.contextToken ?? null,
+            updatedAt: now,
+          })
+          .run();
+        return;
+      }
+
+      this.options.database.db
+        .update(wechatCursors)
+        .set({
+          cursor: patch.cursor ?? existing.cursor,
+          threadGeneration: patch.threadGeneration ?? existing.threadGeneration,
+          ombThreadId: patch.ombThreadId !== undefined ? patch.ombThreadId : existing.ombThreadId,
+          contextToken: patch.contextToken !== undefined ? patch.contextToken : existing.contextToken,
+          updatedAt: now,
+        })
+        .where(eq(wechatCursors.channelId, channelId))
+        .run();
+    });
   }
 
   ingestMessages(
@@ -171,7 +229,7 @@ export class WeChatBridgeCore {
       const nextGen = existing.threadGeneration + 1;
       this.options.database.db
         .update(wechatCursors)
-        .set({ threadGeneration: nextGen, updatedAt: now })
+        .set({ threadGeneration: nextGen, ombThreadId: null, updatedAt: now })
         .where(eq(wechatCursors.channelId, channelId))
         .run();
       return nextGen;
@@ -257,17 +315,21 @@ export class WeChatBridgeCore {
       if (existing) return existing.id;
 
       const id = `wxo_${randomUUID()}`;
+      const clientId = `mh_${randomUUID().replace(/-/g, '')}`;
       this.options.database.db
         .insert(wechatOutbox)
         .values({
           id,
           dedupKey: params.dedupKey,
+          clientId,
           taskId: params.taskId,
           kind: params.kind,
           recipientId: params.recipientId,
           text: params.text,
           attachmentsJson: JSON.stringify(params.attachments),
           status: 'pending',
+          leaseOwner: null,
+          leaseExpiresAt: null,
           attempts: 0,
           lastError: null,
           lastErrorCategory: null,
@@ -280,87 +342,151 @@ export class WeChatBridgeCore {
     });
   }
 
+  claimOutboxBatch(
+    workerId: string,
+    nowDate = new Date(),
+    limit = 10,
+    leaseMs = 60_000,
+  ) {
+    const nowIso = nowDate.toISOString();
+    const leaseExpiresIso = new Date(nowDate.getTime() + leaseMs).toISOString();
+
+    return this.options.database.transaction(() => {
+      const candidates = this.options.database.db
+        .select()
+        .from(wechatOutbox)
+        .where(
+          or(
+            and(
+              eq(wechatOutbox.status, 'pending'),
+              or(isNull(wechatOutbox.nextRetryAt), lte(wechatOutbox.nextRetryAt, nowIso)),
+            ),
+            and(
+              eq(wechatOutbox.status, 'sending'),
+              lte(wechatOutbox.leaseExpiresAt, nowIso),
+            ),
+          ),
+        )
+        .orderBy(asc(wechatOutbox.createdAt), sql`rowid ASC`)
+        .limit(limit)
+        .all();
+
+      const claimed: Array<(typeof candidates)[number] & { clientId: string }> = [];
+      for (const row of candidates) {
+        const stableClientId = row.clientId || `mh_${randomUUID().replace(/-/g, '')}`;
+        this.options.database.db
+          .update(wechatOutbox)
+          .set({
+            status: 'sending',
+            clientId: stableClientId,
+            leaseOwner: workerId,
+            leaseExpiresAt: leaseExpiresIso,
+            attempts: row.attempts + 1,
+          })
+          .where(eq(wechatOutbox.id, row.id))
+          .run();
+
+        claimed.push({
+          ...row,
+          clientId: stableClientId,
+          status: 'sending',
+          leaseOwner: workerId,
+          leaseExpiresAt: leaseExpiresIso,
+          attempts: row.attempts + 1,
+        });
+      }
+
+      return claimed;
+    });
+  }
+
   async flushOutbox(
     sender: WeChatSenderFn,
     nowDate = new Date(),
+    opts: { workerId?: string; leaseMs?: number; limit?: number } = {},
   ): Promise<{ delivered: number; deferred: number; failed: number }> {
-    const nowIso = nowDate.toISOString();
-    const candidates = this.options.database.db
-      .select()
-      .from(wechatOutbox)
-      .where(
-        and(
-          eq(wechatOutbox.status, 'pending'),
-          or(isNull(wechatOutbox.nextRetryAt), lte(wechatOutbox.nextRetryAt, nowIso)),
-        ),
-      )
-      .orderBy(asc(wechatOutbox.createdAt), sql`rowid ASC`)
-      .all();
+    if (this.flushing) {
+      return { delivered: 0, deferred: 0, failed: 0 };
+    }
+    this.flushing = true;
+
+    const workerId = opts.workerId ?? `wxw_${randomUUID()}`;
+    const leaseMs = opts.leaseMs ?? 60_000;
+    const limit = opts.limit ?? 10;
 
     let delivered = 0;
     let deferred = 0;
     let failed = 0;
 
-    for (const row of candidates) {
-      try {
-        await sender({
-          recipientId: row.recipientId,
-          kind: row.kind as 'progress' | 'final' | 'alert',
-          text: row.text,
-          attachments: JSON.parse(row.attachmentsJson) as TaskAttachment[],
-          dedupKey: row.dedupKey,
-        });
+    try {
+      const claimed = this.claimOutboxBatch(workerId, nowDate, limit, leaseMs);
 
-        this.options.database.db
-          .update(wechatOutbox)
-          .set({
-            status: 'delivered',
-            attempts: row.attempts + 1,
-            lastError: null,
-            lastErrorCategory: null,
-            deliveredAt: new Date().toISOString(),
-          })
-          .where(eq(wechatOutbox.id, row.id))
-          .run();
-        delivered += 1;
-      } catch (err) {
-        const mausErr =
-          err instanceof MausHubError
-            ? err
-            : classifyUpstreamError(
-                (err as { status?: number })?.status ?? null,
-                err instanceof Error ? err.message : String(err),
-                'WeChatBridgeCore',
-              );
+      for (const row of claimed) {
+        try {
+          await sender({
+            recipientId: row.recipientId,
+            kind: row.kind as 'progress' | 'final' | 'alert',
+            text: row.text,
+            attachments: JSON.parse(row.attachmentsJson) as TaskAttachment[],
+            dedupKey: row.dedupKey,
+            clientId: row.clientId,
+          });
 
-        const retryDelayMs =
-          mausErr.category === 'QUOTA_EXCEEDED'
-            ? 60_000
-            : mausErr.category === 'PLATFORM_BUSY'
-              ? 10_000
-              : 15_000;
+          this.options.database.db
+            .update(wechatOutbox)
+            .set({
+              status: 'delivered',
+              leaseOwner: null,
+              leaseExpiresAt: null,
+              lastError: null,
+              lastErrorCategory: null,
+              deliveredAt: new Date().toISOString(),
+            })
+            .where(and(eq(wechatOutbox.id, row.id), eq(wechatOutbox.leaseOwner, workerId)))
+            .run();
+          delivered += 1;
+        } catch (err) {
+          const mausErr =
+            err instanceof MausHubError
+              ? err
+              : classifyUpstreamError(
+                  (err as { status?: number })?.status ?? null,
+                  err instanceof Error ? err.message : String(err),
+                  'WeChatBridgeCore',
+                );
 
-        const nextRetryAt = new Date(nowDate.getTime() + retryDelayMs).toISOString();
-        const shouldKeepPending = mausErr.retryable || mausErr.category === 'QUOTA_EXCEEDED';
+          const retryDelayMs =
+            mausErr.category === 'QUOTA_EXCEEDED'
+              ? 60_000
+              : mausErr.category === 'PLATFORM_BUSY'
+                ? 10_000
+                : 15_000;
 
-        this.options.database.db
-          .update(wechatOutbox)
-          .set({
-            status: shouldKeepPending ? 'pending' : 'failed',
-            attempts: row.attempts + 1,
-            lastError: mausErr.message,
-            lastErrorCategory: mausErr.category,
-            nextRetryAt: shouldKeepPending ? nextRetryAt : null,
-          })
-          .where(eq(wechatOutbox.id, row.id))
-          .run();
+          const nextRetryAt = new Date(nowDate.getTime() + retryDelayMs).toISOString();
+          const shouldKeepPending = mausErr.retryable || mausErr.category === 'QUOTA_EXCEEDED';
 
-        if (shouldKeepPending) deferred += 1;
-        else failed += 1;
+          this.options.database.db
+            .update(wechatOutbox)
+            .set({
+              status: shouldKeepPending ? 'pending' : 'failed',
+              leaseOwner: null,
+              leaseExpiresAt: null,
+              lastError: mausErr.message,
+              lastErrorCategory: mausErr.category,
+              nextRetryAt: shouldKeepPending ? nextRetryAt : null,
+            })
+            .where(and(eq(wechatOutbox.id, row.id), eq(wechatOutbox.leaseOwner, workerId)))
+            .run();
+
+          if (shouldKeepPending) deferred += 1;
+          else failed += 1;
+        }
       }
-    }
 
-    return { delivered, deferred, failed };
+      return { delivered, deferred, failed };
+    } finally {
+      this.flushing = false;
+    }
   }
 
   getOutboxItem(id: string) {

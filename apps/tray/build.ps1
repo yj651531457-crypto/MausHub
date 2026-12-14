@@ -19,6 +19,7 @@ $sources = @(
   /reference:System.Windows.Forms.dll `
   /reference:System.Drawing.dll `
   /reference:System.Net.Http.dll `
+  /reference:System.Security.dll `
   /reference:System.Web.Extensions.dll `
   @sources
 

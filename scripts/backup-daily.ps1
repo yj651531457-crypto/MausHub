@@ -25,6 +25,14 @@ function Backup-SqliteFile($srcDb, $dstDb) {
   $escaped = $dstDb.Replace("'", "''")
   & node -e "const { DatabaseSync } = require('node:sqlite'); const db = new DatabaseSync(process.argv[1], { readOnly: true }); db.exec('PRAGMA busy_timeout=5000;'); db.exec(""VACUUM INTO '"" + process.argv[2].replace(/'/g, ""''"") + ""'""); db.close();" $srcDb $dstDb
   if ($LASTEXITCODE -ne 0) { throw "SQLite online backup failed for $srcDb" }
+
+  $keyHex = if ($env:MAUSHUB_BACKUP_KEY_HEX) { $env:MAUSHUB_BACKUP_KEY_HEX } elseif ($cfg.encryptKeyHex) { $cfg.encryptKeyHex } else { $null }
+  if ($keyHex) {
+    $encDb = "$dstDb.enc"
+    & node -e "const fs=require('fs'),crypto=require('crypto'); const key=Buffer.from(process.argv[3].trim(),'hex'); const iv=crypto.randomBytes(12); const c=crypto.createCipheriv('aes-256-gcm',key,iv); const enc=Buffer.concat([c.update(fs.readFileSync(process.argv[1])),c.final()]); fs.writeFileSync(process.argv[2],Buffer.concat([Buffer.from('MHENC1','ascii'),iv,c.getAuthTag(),enc]));" $dstDb $encDb $keyHex
+    if ($LASTEXITCODE -ne 0) { throw "AES-256-GCM encryption failed for $dstDb" }
+    Remove-Item -Force $dstDb
+  }
 }
 
 Backup-SqliteFile (Join-Path $dataDir 'maushub.db') (Join-Path $dest 'maushub\maushub.db')

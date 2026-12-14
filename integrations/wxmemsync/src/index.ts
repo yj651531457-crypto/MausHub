@@ -14,8 +14,8 @@ export class WxMemSyncClient {
 
   async health(): Promise<WxMemSyncHealth> {
     try {
-      const res = await fetch(`${this.baseUrl}/api/status`, {
-        signal: AbortSignal.timeout(3000),
+      const res = await fetch(`${this.baseUrl}/api/health`, {
+        signal: AbortSignal.timeout(6000),
       });
       if (!res.ok) {
         return { ok: false, baseUrl: this.baseUrl, error: `HTTP ${res.status}` };

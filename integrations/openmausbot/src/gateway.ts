@@ -28,6 +28,7 @@ export interface OmbGatewayOptions {
   logger: Logger;
   heartbeatIntervalMs?: number;
   allowDirectUnverifiedTestMode?: boolean;
+  getSettings?: () => { intakePaused: boolean; maintenanceMode: boolean };
 }
 
 function sendImmediateOpenAiReply(
@@ -134,6 +135,26 @@ export function createOmbGatewayServer(options: OmbGatewayOptions): FastifyInsta
           message: err instanceof Error ? err.message : `Model ${body.model} unavailable`,
           type: 'MODEL_UNAVAILABLE',
           code: 'MODEL_UNAVAILABLE',
+        },
+      });
+    }
+
+    const runtimeSettings = options.getSettings?.();
+    if (runtimeSettings?.maintenanceMode) {
+      return reply.code(503).send({
+        error: {
+          message: 'MausHub is in maintenance mode and not accepting new tasks.',
+          type: 'MAINTENANCE_MODE',
+          code: 'MAINTENANCE_MODE',
+        },
+      });
+    }
+    if (runtimeSettings?.intakePaused) {
+      return reply.code(503).send({
+        error: {
+          message: 'MausHub task intake is paused.',
+          type: 'INTAKE_PAUSED',
+          code: 'INTAKE_PAUSED',
         },
       });
     }

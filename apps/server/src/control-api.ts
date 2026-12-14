@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import Fastify, { type FastifyInstance } from 'fastify';
@@ -15,9 +16,14 @@ import type { MausHubEventBus } from '@maushub/observability';
 import type { OmbDataReader } from '@maushub/openmausbot';
 import { ResultCenter } from '@maushub/result-delivery';
 import { PlatformScheduler } from '@maushub/scheduler';
-import type { RuntimePaths, SecretStore } from '@maushub/security';
+import {
+  encryptFileAes256Gcm,
+  generateBackupKeyHex,
+  type RuntimePaths,
+  type SecretStore,
+} from '@maushub/security';
 import { SessionManager } from '@maushub/session-manager';
-import type { WeChatLiveRunner } from '@maushub/wechat';
+import type { WeChatBridgeCore, WeChatLiveRunner } from '@maushub/wechat';
 import type { WxMemSyncClient } from '@maushub/wxmemsync';
 
 export interface ServerSettingsState {
@@ -44,12 +50,16 @@ export interface ControlApiOptions {
   scheduler: PlatformScheduler;
   automationScheduler: AutomationScheduler;
   wxMemSyncClient: WxMemSyncClient;
+  wechatBridge?: WeChatBridgeCore;
+  wechatOwnerId?: string;
   wechatLiveRunner?: WeChatLiveRunner | null;
   ombReader?: OmbDataReader | null;
   eventBus: MausHubEventBus;
   settings: ServerSettingsState;
   dashboardDistDir?: string;
   heartbeatIntervalMs?: number;
+  controlToken?: string;
+  getControlToken?: () => string | undefined;
 }
 
 const MIME_BY_EXT: Record<string, string> = {
@@ -71,6 +81,67 @@ export function createControlApiServer(options: ControlApiOptions): FastifyInsta
   const app = Fastify({ logger: false });
   const heartbeatMs = options.heartbeatIntervalMs ?? 15_000;
   const recentLogs: Array<{ at: string; type: string; summary: string }> = [];
+
+  const getToken = () =>
+    options.getControlToken?.() ?? options.controlToken ?? process.env.MAUSHUB_CONTROL_TOKEN;
+
+  const isTokenValid = (provided: string, expected: string): boolean => {
+    const expectedBuf = Buffer.from(expected, 'utf8');
+    const providedBuf = Buffer.from(provided, 'utf8');
+    return (
+      expectedBuf.length === providedBuf.length &&
+      crypto.timingSafeEqual(expectedBuf, providedBuf)
+    );
+  };
+
+  const readCookie = (cookieHeader: string | undefined, name: string): string => {
+    if (!cookieHeader) return '';
+    for (const part of cookieHeader.split(';')) {
+      const idx = part.indexOf('=');
+      if (idx <= 0) continue;
+      if (part.slice(0, idx).trim() === name) {
+        return decodeURIComponent(part.slice(idx + 1).trim());
+      }
+    }
+    return '';
+  };
+
+  app.addHook('onRequest', async (request, reply) => {
+    const origin = request.headers.origin;
+    if (origin && !/^https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?$/i.test(origin)) {
+      return reply.code(403).send({ error: 'Forbidden origin' });
+    }
+
+    const effectiveToken = getToken();
+    if (
+      effectiveToken &&
+      request.url.startsWith('/api/') &&
+      !request.url.startsWith('/api/health')
+    ) {
+      const authHeader = request.headers.authorization ?? '';
+      const bearer = authHeader.startsWith('Bearer ') ? authHeader.slice(7) : '';
+      const cookieToken = readCookie(request.headers.cookie, 'mh_auth');
+      if (!isTokenValid(bearer, effectiveToken) && !isTokenValid(cookieToken, effectiveToken)) {
+        return reply.code(401).send({ error: 'Unauthorized' });
+      }
+    }
+  });
+
+  app.get<{ Querystring: { token?: string } }>('/auth/bootstrap', async (req, reply) => {
+    const effectiveToken = getToken();
+    if (!effectiveToken) {
+      return reply.redirect('/');
+    }
+    const provided = typeof req.query?.token === 'string' ? req.query.token : '';
+    if (!isTokenValid(provided, effectiveToken)) {
+      return reply.code(401).send({ error: 'Invalid bootstrap token' });
+    }
+    reply.header(
+      'Set-Cookie',
+      `mh_auth=${encodeURIComponent(effectiveToken)}; HttpOnly; SameSite=Strict; Path=/`,
+    );
+    return reply.redirect('/');
+  });
 
   options.eventBus.subscribe((ev) => {
     recentLogs.push({
@@ -194,6 +265,35 @@ export function createControlApiServer(options: ControlApiOptions): FastifyInsta
 
   app.post<{ Params: { id: string } }>('/api/deliveries/:id/retry', async (req) => {
     const delivery = options.resultCenter.markDeliveryPendingForRetry(req.params.id);
+    if (delivery.target === 'owner_wechat' && options.wechatBridge) {
+      const existingOutbox = options.database.db
+        .select()
+        .from(wechatOutbox)
+        .where(eq(wechatOutbox.dedupKey, `final:${delivery.taskId}`))
+        .get();
+      if (existingOutbox) {
+        options.database.db
+          .update(wechatOutbox)
+          .set({
+            status: 'pending',
+            nextRetryAt: null,
+            leaseOwner: null,
+            leaseExpiresAt: null,
+          })
+          .where(eq(wechatOutbox.id, existingOutbox.id))
+          .run();
+      } else {
+        const result = options.resultCenter.getResult(delivery.taskId);
+        if (result) {
+          options.wechatBridge.enqueueFinalReply(
+            delivery.taskId,
+            options.wechatOwnerId ?? 'owner@im.wechat',
+            result.finalText || '任务已完成',
+            result.attachments,
+          );
+        }
+      }
+    }
     return { delivery };
   });
 
@@ -243,7 +343,7 @@ export function createControlApiServer(options: ControlApiOptions): FastifyInsta
     const files = fs.existsSync(options.paths.backupsDir)
       ? fs
           .readdirSync(options.paths.backupsDir)
-          .filter((f) => f.endsWith('.db'))
+          .filter((f) => f.endsWith('.db') || f.endsWith('.enc'))
           .sort()
           .reverse()
       : [];
@@ -256,9 +356,22 @@ export function createControlApiServer(options: ControlApiOptions): FastifyInsta
 
   app.post('/api/backup/run', async () => {
     const stamp = new Date().toISOString().replace(/[-:T.Z]/g, '').slice(0, 14);
-    const dest = path.join(options.paths.backupsDir, `maushub-${stamp}.db`);
-    await options.database.backupTo(dest);
-    return { ok: true, dest };
+    const tmpDest = path.join(options.paths.backupsDir, `maushub-${stamp}.tmp.db`);
+    const encDest = path.join(options.paths.backupsDir, `maushub-${stamp}.db.enc`);
+    await options.database.backupTo(tmpDest);
+    try {
+      let keyHex = await options.secretStore.get('backup_encryption_key');
+      if (!keyHex) {
+        keyHex = generateBackupKeyHex();
+        await options.secretStore.set('backup_encryption_key', keyHex);
+      }
+      encryptFileAes256Gcm(tmpDest, encDest, keyHex);
+    } finally {
+      if (fs.existsSync(tmpDest)) {
+        fs.unlinkSync(tmpDest);
+      }
+    }
+    return { ok: true, dest: encDest, encrypted: true };
   });
 
   app.get('/api/backup/integrity', async () => {
@@ -341,6 +454,39 @@ export function createControlApiServer(options: ControlApiOptions): FastifyInsta
   });
 
   app.post<{
+    Body?: { kind?: string; includeTaskBound?: boolean };
+  }>('/api/confirmations/dismiss-all', async (req) => {
+    const now = new Date().toISOString();
+    const kindFilter = req.body?.kind;
+    const includeTaskBound = Boolean(req.body?.includeTaskBound);
+    const openRows = options.database.db
+      .select()
+      .from(pendingConfirmations)
+      .where(eq(pendingConfirmations.status, 'open'))
+      .all();
+
+    let dismissed = 0;
+    for (const row of openRows) {
+      if (kindFilter && row.kind !== kindFilter) continue;
+      if (row.taskId && !includeTaskBound) continue;
+      options.database.db
+        .update(pendingConfirmations)
+        .set({
+          status: 'rejected',
+          resolutionNote: '批量清理',
+          resolvedAt: now,
+        })
+        .where(eq(pendingConfirmations.id, row.id))
+        .run();
+      if (row.taskId) {
+        options.scheduler.resolveWaitingApproval(row.taskId, 'rejected', '批量清理');
+      }
+      dismissed += 1;
+    }
+    return { ok: true, dismissed };
+  });
+
+  app.post<{
     Params: { id: string };
     Body: { status: 'approved' | 'rejected'; note?: string };
   }>('/api/confirmations/:id/resolve', async (req) => {
@@ -359,6 +505,13 @@ export function createControlApiServer(options: ControlApiOptions): FastifyInsta
       .from(pendingConfirmations)
       .where(eq(pendingConfirmations.id, req.params.id))
       .get();
+    if (row?.taskId) {
+      options.scheduler.resolveWaitingApproval(
+        row.taskId,
+        req.body.status,
+        req.body.note,
+      );
+    }
     return { confirmation: row };
   });
 

@@ -29,6 +29,10 @@ export interface OmbAssignmentContext {
   assigneeBotId: string;
   assigneeThreadId: string;
   brief: string | null;
+  roomRequestId?: string | null;
+  turnId?: string | null;
+  createdAt?: number;
+  finishedAt?: number | null;
 }
 
 export interface OmbThreadContext {
@@ -39,8 +43,14 @@ export interface OmbThreadContext {
   activeAssignment?: OmbAssignmentContext | null;
 }
 
+export interface OmbThreadContextOptions {
+  botId?: string;
+  turnId?: string;
+  roomRequestId?: string;
+}
+
 export interface OmbContextReader {
-  getThreadContext(threadId: string): OmbThreadContext | null;
+  getThreadContext(threadId: string, opts?: OmbThreadContextOptions): OmbThreadContext | null;
 }
 
 export type RouteDecision =
@@ -261,6 +271,71 @@ function detectCommand(text: string): 'new' | 'status' | 'checkin' | null {
   return null;
 }
 
+const TERMINAL_ASSIGNMENT_STATUSES = new Set([
+  'completed',
+  'done',
+  'succeeded',
+  'failed',
+  'error',
+  'cancelled',
+  'canceled',
+  'aborted',
+  'expired',
+  'closed',
+  'rejected',
+  'timeout',
+]);
+
+export function isActiveAssignmentStatus(status: string): boolean {
+  const normalized = status.trim().toLowerCase();
+  if (!normalized) return false;
+  return !TERMINAL_ASSIGNMENT_STATUSES.has(normalized);
+}
+
+function isGroupMessageAddressedToBot(
+  latestMsg: OmbAuthoritativeMessage | undefined,
+  botId: string,
+): boolean {
+  if (!latestMsg) return false;
+  return (
+    Boolean(latestMsg.roomRequestId) ||
+    Boolean(
+      latestMsg.rawJson &&
+        (latestMsg.rawJson.peerAsk === true ||
+          latestMsg.rawJson.mentionBotId === botId ||
+          (Array.isArray(latestMsg.rawJson.mentions) &&
+            latestMsg.rawJson.mentions.includes(botId))),
+    )
+  );
+}
+
+function isValidActiveDelegation(
+  assignment: OmbAssignmentContext,
+  opts: {
+    botId: string;
+    ownerKind: 'bot' | 'group';
+    latestMsg?: OmbAuthoritativeMessage;
+    turnId?: string;
+  },
+): boolean {
+  if (!isActiveAssignmentStatus(assignment.status)) return false;
+  if (assignment.finishedAt !== undefined && assignment.finishedAt !== null) return false;
+  if (assignment.assigneeBotId !== opts.botId) return false;
+  if (!assignment.requesterThreadId) return false;
+
+  if (assignment.turnId && opts.turnId && assignment.turnId !== opts.turnId) {
+    return false;
+  }
+
+  if (assignment.roomRequestId) {
+    if (!opts.latestMsg?.roomRequestId || opts.latestMsg.roomRequestId !== assignment.roomRequestId) {
+      return false;
+    }
+  }
+
+  return true;
+}
+
 export function routeInboundRequest(input: RouteInboundInput): RouteDecision {
   const headers = extractOmbRuntimeHeaders(input.headers);
   const lastUserMsg = getLastUserMessage(input.body.messages);
@@ -302,7 +377,10 @@ export function routeInboundRequest(input: RouteInboundInput): RouteDecision {
 
   // 3. If OmbContextReader is available, resolve authoritative context from OMB SQLite DBs.
   if (input.ombReader && headers.threadId) {
-    const ctx = input.ombReader.getThreadContext(headers.threadId);
+    const ctx = input.ombReader.getThreadContext(headers.threadId, {
+      botId,
+      turnId,
+    });
     if (!ctx) {
       return {
         kind: 'needs_confirmation',
@@ -312,13 +390,110 @@ export function routeInboundRequest(input: RouteInboundInput): RouteDecision {
       };
     }
 
-    // 3a. Delegation check: if this thread belongs to an assignment in runtime.db
-    if (ctx.activeAssignment) {
-      const brief = ctx.activeAssignment.brief?.trim() ?? '';
-      const latestMsg = ctx.latestUserMessages[0];
-      const finalText = brief || (latestMsg?.text?.trim() ?? '') || stripOmbWrappers(rawMsgText);
+    const latestMsg = ctx.latestUserMessages[0];
 
-      if (!finalText && inlineAttachments.length === 0) {
+    // 3a. Group chat isolation & mention gate MUST run BEFORE delegation or command execution.
+    if (ctx.ownerKind === 'group') {
+      if (!isGroupMessageAddressedToBot(latestMsg, botId)) {
+        return {
+          kind: 'ignore_unaddressed',
+          reason: `Group message on thread ${threadId} did not explicitly address bot ${botId}.`,
+        };
+      }
+
+      const authText = latestMsg?.text ?? '';
+      const authAttachments = [...inlineAttachments, ...(latestMsg?.attachments ?? [])];
+      const cmd = detectCommand(authText);
+      const groupIdentity: OmbSessionIdentity = {
+        botId,
+        threadId,
+        sessionType: 'group',
+        groupId: ctx.ownerId,
+        generation: 1,
+      };
+
+      if (cmd) {
+        return { kind: 'command', command: cmd, identity: groupIdentity };
+      }
+
+      if (
+        ctx.activeAssignment &&
+        isValidActiveDelegation(ctx.activeAssignment, {
+          botId,
+          ownerKind: ctx.ownerKind,
+          latestMsg,
+          turnId,
+        })
+      ) {
+        const brief = ctx.activeAssignment.brief?.trim() ?? '';
+        const finalText = brief || authText.trim() || stripOmbWrappers(rawMsgText);
+
+        if (!finalText && authAttachments.length === 0) {
+          return {
+            kind: 'needs_confirmation',
+            reason: 'Delegated task has empty brief and no attachments.',
+            category: 'CONFIRMATION_REQUIRED',
+            rawSummary: rawMsgText.slice(0, 120),
+          };
+        }
+
+        return {
+          kind: 'execute',
+          identity: {
+            botId,
+            threadId,
+            sessionType: 'delegation',
+            groupId: ctx.ownerId,
+            delegationSource: ctx.activeAssignment.requesterThreadId ?? undefined,
+            delegationTaskId: ctx.activeAssignment.id,
+            generation: 1,
+          },
+          promptText: finalText,
+          attachments: authAttachments,
+          idempotencyKey: `${instanceId}:${threadId}:${turnId}`,
+          sourceType: 'omb_delegation',
+        };
+      }
+
+      return {
+        kind: 'execute',
+        identity: groupIdentity,
+        promptText: authText,
+        attachments: authAttachments,
+        idempotencyKey: `${instanceId}:${threadId}:${turnId}`,
+        sourceType: 'omb_group_mention',
+      };
+    }
+
+    // 3b. Direct DM thread: check commands (/new, /status, /checkin) BEFORE delegation.
+    const rawAuthText = latestMsg?.text ?? '';
+    const authAttachments = [...inlineAttachments, ...(latestMsg?.attachments ?? [])];
+    const dmCmd = detectCommand(rawAuthText || stripOmbWrappers(rawMsgText));
+    const dmIdentity: OmbSessionIdentity = {
+      botId,
+      threadId,
+      sessionType: 'dm',
+      generation: 1,
+    };
+
+    if (dmCmd) {
+      return { kind: 'command', command: dmCmd, identity: dmIdentity };
+    }
+
+    // 3c. Valid active delegation on DM/sub-thread (runs even if messages.db has no user row yet)
+    if (
+      ctx.activeAssignment &&
+      isValidActiveDelegation(ctx.activeAssignment, {
+        botId,
+        ownerKind: ctx.ownerKind,
+        latestMsg,
+        turnId,
+      })
+    ) {
+      const brief = ctx.activeAssignment.brief?.trim() ?? '';
+      const finalText = brief || rawAuthText.trim() || stripOmbWrappers(rawMsgText);
+
+      if (!finalText && authAttachments.length === 0) {
         return {
           kind: 'needs_confirmation',
           reason: 'Delegated task has empty brief and no attachments.',
@@ -338,59 +513,12 @@ export function routeInboundRequest(input: RouteInboundInput): RouteDecision {
           generation: 1,
         },
         promptText: finalText,
-        attachments: [...inlineAttachments, ...(latestMsg?.attachments ?? [])],
+        attachments: authAttachments,
         idempotencyKey: `${instanceId}:${threadId}:${turnId}`,
         sourceType: 'omb_delegation',
       };
     }
 
-    // 3b. Group chat isolation & mention gate
-    if (ctx.ownerKind === 'group') {
-      const latestMsg = ctx.latestUserMessages[0];
-      const isAddressedToBot =
-        Boolean(latestMsg?.roomRequestId) ||
-        Boolean(
-          latestMsg?.rawJson &&
-            (latestMsg.rawJson.peerAsk === true ||
-              latestMsg.rawJson.mentionBotId === botId ||
-              (Array.isArray(latestMsg.rawJson.mentions) &&
-                latestMsg.rawJson.mentions.includes(botId))),
-        );
-
-      if (!isAddressedToBot) {
-        return {
-          kind: 'ignore_unaddressed',
-          reason: `Group message on thread ${threadId} did not explicitly address bot ${botId}.`,
-        };
-      }
-
-      const authText = latestMsg?.text ?? '';
-      const authAttachments = [...inlineAttachments, ...(latestMsg?.attachments ?? [])];
-      const cmd = detectCommand(authText);
-      const identity: OmbSessionIdentity = {
-        botId,
-        threadId,
-        sessionType: 'group',
-        groupId: ctx.ownerId,
-        generation: 1,
-      };
-
-      if (cmd) {
-        return { kind: 'command', command: cmd, identity };
-      }
-
-      return {
-        kind: 'execute',
-        identity,
-        promptText: authText,
-        attachments: authAttachments,
-        idempotencyKey: `${instanceId}:${threadId}:${turnId}`,
-        sourceType: 'omb_group_mention',
-      };
-    }
-
-    // 3c. Direct DM thread
-    const latestMsg = ctx.latestUserMessages[0];
     if (!latestMsg) {
       return {
         kind: 'needs_confirmation',
@@ -401,8 +529,7 @@ export function routeInboundRequest(input: RouteInboundInput): RouteDecision {
     }
 
     // Strict T11: if current message is image-only (empty text + attachments), never fall back to an older user message's text!
-    const authText = latestMsg.text ?? '';
-    const authAttachments = [...inlineAttachments, ...(latestMsg.attachments ?? [])];
+    const authText = rawAuthText;
 
     if (!authText.trim() && authAttachments.length === 0) {
       return {
@@ -413,12 +540,7 @@ export function routeInboundRequest(input: RouteInboundInput): RouteDecision {
       };
     }
 
-    const identity: OmbSessionIdentity = {
-      botId,
-      threadId,
-      sessionType: 'dm',
-      generation: 1,
-    };
+    const identity = dmIdentity;
 
     const cmd = detectCommand(authText);
     if (cmd) {

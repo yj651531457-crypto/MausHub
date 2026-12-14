@@ -1,4 +1,5 @@
 import { spawn, type ChildProcess } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import Fastify, { type FastifyInstance } from 'fastify';
@@ -57,6 +58,7 @@ export interface SupervisorOptions {
   ombUrl?: string;
   dataDir?: string;
   autoSpawnServer?: boolean;
+  controlToken?: string;
 }
 
 export class MausHubSupervisor {
@@ -67,6 +69,7 @@ export class MausHubSupervisor {
   private readonly ombUrl: string;
   private readonly serverEntryPath: string;
   private readonly autoSpawnServer: boolean;
+  private readonly controlToken?: string;
 
   private serverProc: ChildProcess | null = null;
   private serverRestarts = 0;
@@ -91,8 +94,27 @@ export class MausHubSupervisor {
       options.serverEntryPath ??
       path.resolve(import.meta.dirname, '..', '..', 'server', 'dist', 'index.js');
     this.autoSpawnServer = options.autoSpawnServer ?? true;
+    this.controlToken = options.controlToken ?? process.env.MAUSHUB_CONTROL_TOKEN;
 
     this.app = Fastify({ logger: false });
+    this.app.addHook('onRequest', async (request, reply) => {
+      const origin = request.headers.origin;
+      if (origin && !/^https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?$/i.test(origin)) {
+        return reply.code(403).send({ error: 'Forbidden origin' });
+      }
+      if (this.controlToken && request.method !== 'GET') {
+        const authHeader = request.headers.authorization ?? '';
+        const provided = authHeader.startsWith('Bearer ') ? authHeader.slice(7) : '';
+        const expectedBuf = Buffer.from(this.controlToken, 'utf8');
+        const providedBuf = Buffer.from(provided, 'utf8');
+        if (
+          expectedBuf.length !== providedBuf.length ||
+          !crypto.timingSafeEqual(expectedBuf, providedBuf)
+        ) {
+          return reply.code(401).send({ error: 'Unauthorized' });
+        }
+      }
+    });
     this.registerRoutes(paths.logsDir);
   }
 
@@ -168,9 +190,11 @@ export class MausHubSupervisor {
 
     this.app.post<{ Body: { enabled: boolean } }>('/mode/maintenance', async (req) => {
       this.maintenanceMode = Boolean(req.body?.enabled);
+      const headers: Record<string, string> = { 'content-type': 'application/json' };
+      if (this.controlToken) headers.authorization = `Bearer ${this.controlToken}`;
       await fetch(`${this.controlUrl}/api/settings`, {
         method: 'PATCH',
-        headers: { 'content-type': 'application/json' },
+        headers,
         body: JSON.stringify({ maintenanceMode: this.maintenanceMode }),
       }).catch(() => {});
       return { ok: true, maintenanceMode: this.maintenanceMode };
@@ -178,9 +202,11 @@ export class MausHubSupervisor {
 
     this.app.post<{ Body: { paused: boolean } }>('/mode/pause', async (req) => {
       this.intakePaused = Boolean(req.body?.paused);
+      const headers: Record<string, string> = { 'content-type': 'application/json' };
+      if (this.controlToken) headers.authorization = `Bearer ${this.controlToken}`;
       await fetch(`${this.controlUrl}/api/settings`, {
         method: 'PATCH',
-        headers: { 'content-type': 'application/json' },
+        headers,
         body: JSON.stringify({ intakePaused: this.intakePaused }),
       }).catch(() => {});
       return { ok: true, intakePaused: this.intakePaused };
@@ -231,7 +257,12 @@ export class MausHubSupervisor {
 
   private async pollHealth(): Promise<void> {
     try {
+      const headers: Record<string, string> = {};
+      if (this.controlToken) {
+        headers.authorization = `Bearer ${this.controlToken}`;
+      }
       const res = await fetch(`${this.controlUrl}/api/overview`, {
+        headers,
         signal: AbortSignal.timeout(3000),
       });
       if (res.ok) {

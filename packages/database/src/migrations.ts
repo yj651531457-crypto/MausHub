@@ -99,6 +99,8 @@ const DDL_STATEMENTS = [
     channel_id TEXT PRIMARY KEY,
     cursor TEXT NOT NULL,
     thread_generation INTEGER NOT NULL DEFAULT 1,
+    omb_thread_id TEXT,
+    context_token TEXT,
     updated_at TEXT NOT NULL
   )`,
 
@@ -120,12 +122,15 @@ const DDL_STATEMENTS = [
   `CREATE TABLE IF NOT EXISTS wechat_outbox (
     id TEXT PRIMARY KEY,
     dedup_key TEXT NOT NULL,
+    client_id TEXT,
     task_id TEXT,
     kind TEXT NOT NULL,
     recipient_id TEXT NOT NULL,
     text TEXT NOT NULL,
     attachments_json TEXT NOT NULL DEFAULT '[]',
     status TEXT NOT NULL,
+    lease_owner TEXT,
+    lease_expires_at TEXT,
     attempts INTEGER NOT NULL DEFAULT 0,
     last_error TEXT,
     last_error_category TEXT,
@@ -150,6 +155,18 @@ const DDL_STATEMENTS = [
   `CREATE INDEX IF NOT EXISTS pending_confirmations_status_idx ON pending_confirmations (status)`,
 ];
 
+function ensureColumn(raw: DatabaseSync, table: string, column: string, definition: string): void {
+  const cols = raw.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>;
+  if (!cols.some((c) => c.name === column)) {
+    raw.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition};`);
+  }
+}
+
 export function runMigrations(raw: DatabaseSync): void {
   raw.exec(DDL_STATEMENTS.join(';\n') + ';');
+  ensureColumn(raw, 'wechat_cursors', 'omb_thread_id', 'TEXT');
+  ensureColumn(raw, 'wechat_cursors', 'context_token', 'TEXT');
+  ensureColumn(raw, 'wechat_outbox', 'client_id', 'TEXT');
+  ensureColumn(raw, 'wechat_outbox', 'lease_owner', 'TEXT');
+  ensureColumn(raw, 'wechat_outbox', 'lease_expires_at', 'TEXT');
 }

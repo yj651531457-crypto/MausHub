@@ -27,6 +27,10 @@ export interface IlinkUpdateItem {
     aeskey?: string;
     media?: { encrypt_query_param?: string; aes_key?: string };
   };
+  file_item?: {
+    file_name?: string;
+    media?: { encrypt_query_param?: string; aes_key?: string };
+  };
 }
 
 export interface IlinkUpdateMessage {
@@ -104,9 +108,11 @@ export function assertSafeOutboundPath(filePath: string, kind: 'image' | 'file' 
 export class IlinkClient {
   private readonly channelVersion: string;
   private readonly defaultBaseUrl: string;
+  private readonly cdnBaseUrl: string;
 
-  constructor(options: { baseUrl?: string; channelVersion?: string } = {}) {
+  constructor(options: { baseUrl?: string; cdnBaseUrl?: string; channelVersion?: string } = {}) {
     this.defaultBaseUrl = (options.baseUrl ?? 'https://ilinkai.weixin.qq.com').replace(/\/+$/, '');
+    this.cdnBaseUrl = (options.cdnBaseUrl ?? 'https://novac2c.cdn.weixin.qq.com/c2c').replace(/\/+$/, '');
     this.channelVersion = options.channelVersion ?? '1.0.0';
   }
 
@@ -240,6 +246,239 @@ export class IlinkClient {
         component: 'IlinkClient',
         message: `iLink sendmessage rejected (code=${code}, errmsg=${data.errmsg ?? ''})`,
         retryable: isQuota,
+      });
+    }
+  }
+
+  private parseAesKey(aesKeySpec: string): Buffer {
+    if (!aesKeySpec) {
+      throw new Error('Missing AES key');
+    }
+    if (/^[0-9a-f]{32}$/i.test(aesKeySpec)) {
+      return Buffer.from(aesKeySpec, 'hex');
+    }
+    const decoded = Buffer.from(aesKeySpec, 'base64');
+    if (decoded.length === 16) {
+      return decoded;
+    }
+    if (decoded.length === 32 && /^[0-9a-f]{32}$/i.test(decoded.toString('ascii'))) {
+      return Buffer.from(decoded.toString('ascii'), 'hex');
+    }
+    throw new Error(`Unsupported AES key format (decoded=${decoded.length} bytes)`);
+  }
+
+  async downloadAndDecryptMedia(encryptQueryParam: string, aesKeySpec: string): Promise<Buffer> {
+    const url = `${this.cdnBaseUrl}/download?encrypted_query_param=${encodeURIComponent(encryptQueryParam)}`;
+    const res = await fetch(url, {
+      method: 'GET',
+      signal: AbortSignal.timeout(30_000),
+    });
+    if (!res.ok) {
+      throw new MausHubError({
+        category: 'NETWORK_ERROR',
+        component: 'IlinkClient',
+        message: `CDN download failed: HTTP ${res.status}`,
+        retryable: res.status >= 500,
+      });
+    }
+    const encrypted = Buffer.from(await res.arrayBuffer());
+    const keyBuf = this.parseAesKey(aesKeySpec);
+    return decryptAes128Ecb(encrypted, keyBuf);
+  }
+
+  async downloadAndDecryptImage(encryptQueryParam: string, aesKeySpec: string): Promise<Buffer> {
+    return this.downloadAndDecryptMedia(encryptQueryParam, aesKeySpec);
+  }
+
+  async downloadAndDecryptFile(encryptQueryParam: string, aesKeySpec: string): Promise<Buffer> {
+    return this.downloadAndDecryptMedia(encryptQueryParam, aesKeySpec);
+  }
+
+  async uploadMediaToCdn(
+    creds: IlinkCredentials,
+    filePath: string,
+    mediaType: 1 | 3,
+    toUserId: string,
+  ): Promise<{
+    downloadParam: string;
+    aesKeyHex: string;
+    aesKeyBase64: string;
+    rawSize: number;
+    ciphertextSize: number;
+    fileName: string;
+  }> {
+    const resolved = assertSafeOutboundPath(filePath, mediaType === 1 ? 'image' : 'file');
+    const plainBuf = fs.readFileSync(resolved);
+    const aesKey = crypto.randomBytes(16);
+    const aesKeyHex = aesKey.toString('hex');
+    const aesKeyBase64 = Buffer.from(aesKeyHex, 'utf8').toString('base64');
+    const filekey = crypto.randomBytes(16).toString('hex');
+    const rawSize = plainBuf.length;
+    const rawMd5 = crypto.createHash('md5').update(plainBuf).digest('hex');
+    const encrypted = encryptAes128Ecb(plainBuf, aesKey);
+    const ciphertextSize = encrypted.length;
+
+    const uploadResp = await this.postIlink<{
+      ret?: number;
+      errcode?: number;
+      errmsg?: string;
+      upload_param?: string;
+    }>(
+      creds,
+      '/ilink/bot/getuploadurl',
+      {
+        filekey,
+        media_type: mediaType,
+        to_user_id: toUserId,
+        rawsize: rawSize,
+        rawfilemd5: rawMd5,
+        filesize: ciphertextSize,
+        no_need_thumb: true,
+        aeskey: aesKeyHex,
+      },
+      15_000,
+    );
+
+    if (!uploadResp.upload_param) {
+      throw new MausHubError({
+        category: 'NETWORK_ERROR',
+        component: 'IlinkClient',
+        message: `getuploadurl missing upload_param (errmsg=${uploadResp.errmsg ?? ''})`,
+        retryable: true,
+      });
+    }
+
+    const cdnUrl = `${this.cdnBaseUrl}/upload?encrypted_query_param=${encodeURIComponent(
+      uploadResp.upload_param,
+    )}&filekey=${encodeURIComponent(filekey)}`;
+
+    const putRes = await fetch(cdnUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/octet-stream' },
+      body: new Uint8Array(encrypted),
+      signal: AbortSignal.timeout(30_000),
+    });
+
+    if (!putRes.ok) {
+      throw new MausHubError({
+        category: 'NETWORK_ERROR',
+        component: 'IlinkClient',
+        message: `CDN upload failed: HTTP ${putRes.status}`,
+        retryable: putRes.status >= 500,
+      });
+    }
+
+    const downloadParam = putRes.headers.get('x-encrypted-param');
+    if (!downloadParam) {
+      throw new MausHubError({
+        category: 'NETWORK_ERROR',
+        component: 'IlinkClient',
+        message: 'CDN upload response missing x-encrypted-param header',
+        retryable: true,
+      });
+    }
+
+    return {
+      downloadParam,
+      aesKeyHex,
+      aesKeyBase64,
+      rawSize,
+      ciphertextSize,
+      fileName: path.basename(resolved),
+    };
+  }
+
+  async sendImageMessage(
+    creds: IlinkCredentials,
+    toUserId: string,
+    imagePath: string,
+    contextToken: string,
+    clientId?: string,
+  ): Promise<void> {
+    const uploaded = await this.uploadMediaToCdn(creds, imagePath, 1, toUserId);
+    const msg = {
+      from_user_id: '',
+      to_user_id: toUserId,
+      client_id: clientId ?? crypto.randomUUID(),
+      message_type: 2,
+      message_state: 2,
+      context_token: contextToken,
+      item_list: [
+        {
+          type: 2,
+          image_item: {
+            media: {
+              encrypt_query_param: uploaded.downloadParam,
+              aes_key: uploaded.aesKeyBase64,
+              encrypt_type: 1,
+            },
+            mid_size: uploaded.ciphertextSize,
+          },
+        },
+      ],
+    };
+
+    const data = await this.postIlink<{ ret?: number; errcode?: number; errmsg?: string }>(
+      creds,
+      '/ilink/bot/sendmessage',
+      { msg },
+      15_000,
+    );
+
+    if ((data.ret !== undefined && data.ret !== 0) || (data.errcode !== undefined && data.errcode !== 0)) {
+      throw new MausHubError({
+        category: 'NETWORK_ERROR',
+        component: 'IlinkClient',
+        message: `iLink sendImageMessage rejected (errmsg=${data.errmsg ?? ''})`,
+        retryable: true,
+      });
+    }
+  }
+
+  async sendFileMessage(
+    creds: IlinkCredentials,
+    toUserId: string,
+    filePath: string,
+    contextToken: string,
+    clientId?: string,
+  ): Promise<void> {
+    const uploaded = await this.uploadMediaToCdn(creds, filePath, 3, toUserId);
+    const msg = {
+      from_user_id: '',
+      to_user_id: toUserId,
+      client_id: clientId ?? crypto.randomUUID(),
+      message_type: 2,
+      message_state: 2,
+      context_token: contextToken,
+      item_list: [
+        {
+          type: 4,
+          file_item: {
+            media: {
+              encrypt_query_param: uploaded.downloadParam,
+              aes_key: uploaded.aesKeyBase64,
+              encrypt_type: 1,
+            },
+            file_name: uploaded.fileName,
+            len: String(uploaded.rawSize),
+          },
+        },
+      ],
+    };
+
+    const data = await this.postIlink<{ ret?: number; errcode?: number; errmsg?: string }>(
+      creds,
+      '/ilink/bot/sendmessage',
+      { msg },
+      15_000,
+    );
+
+    if ((data.ret !== undefined && data.ret !== 0) || (data.errcode !== undefined && data.errcode !== 0)) {
+      throw new MausHubError({
+        category: 'NETWORK_ERROR',
+        component: 'IlinkClient',
+        message: `iLink sendFileMessage rejected (errmsg=${data.errmsg ?? ''})`,
+        retryable: true,
       });
     }
   }

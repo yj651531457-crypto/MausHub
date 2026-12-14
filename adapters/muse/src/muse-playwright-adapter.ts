@@ -32,6 +32,8 @@ export interface MusePlaywrightAdapterOptions {
   proxyBypass?: string;
   headless?: boolean;
   maxWaitMs?: number;
+  pollIntervalMs?: number;
+  pageProvider?: () => Promise<PlaywrightPageLike>;
 }
 
 interface MuseMessageSnap {
@@ -45,6 +47,7 @@ interface MuseMessageSnap {
 interface MusePageSnap {
   url: string;
   title: string;
+  sessionId: string;
   loggedIn: boolean;
   isGenerating: boolean;
   messages: MuseMessageSnap[];
@@ -102,6 +105,7 @@ export class MusePlaywrightAdapter implements AgentAdapter {
     {
       task: AgentTask;
       knownIds: Set<string>;
+      expectedSessionId: string;
       cancelled: boolean;
       submitted: boolean;
     }
@@ -123,6 +127,9 @@ export class MusePlaywrightAdapter implements AgentAdapter {
   }
 
   private async ensurePage(): Promise<PlaywrightPageLike> {
+    if (this.options.pageProvider) {
+      return this.options.pageProvider();
+    }
     if (this.page && !this.page.isClosed()) return this.page;
     if (!this.context) {
       fs.mkdirSync(this.options.profileDir, { recursive: true });
@@ -173,6 +180,17 @@ export class MusePlaywrightAdapter implements AgentAdapter {
     return page.evaluate<MusePageSnap, number>((maxItems) => {
       const url = location.href;
       const title = document.title;
+      const urlMatch = url.match(/\/(?:c|chat|thread|conversation)\/([^/?#]+)/i);
+      const activeEl = document.querySelector(
+        '[data-conversation-id], [data-session-id], [data-thread-id], [aria-current="page"]',
+      );
+      const attrId =
+        activeEl?.getAttribute('data-conversation-id') ||
+        activeEl?.getAttribute('data-session-id') ||
+        activeEl?.getAttribute('data-thread-id') ||
+        '';
+      const sessionId =
+        attrId || (urlMatch?.[1] ?? '') || `${location.pathname || '/'}:${title || 'muse'}`;
       const composer =
         document.querySelector('textarea[data-hatch-composer-prehydration-input]') ||
         document.querySelector('textarea[aria-label="消息"]') ||
@@ -252,7 +270,7 @@ export class MusePlaywrightAdapter implements AgentAdapter {
         return { id, role, text: raw, buttons: actionButtons.map((b) => b.text), media };
       });
 
-      return { url, title, loggedIn, isGenerating, messages };
+      return { url, title, sessionId, loggedIn, isGenerating, messages };
     }, limit);
   }
 
@@ -307,19 +325,40 @@ export class MusePlaywrightAdapter implements AgentAdapter {
   }
 
   async createSession(request: SessionRequest): Promise<NativeSession> {
+    const page = await this.ensurePage();
+    const snap = await this.inspectPage(page, 3);
+    if (!snap.sessionId) {
+      throw new MausHubError({
+        category: 'SESSION_DRIFT',
+        component: 'MusePlaywrightAdapter',
+        message: 'Unable to observe a real Muse native session ID from the page.',
+      });
+    }
     const now = new Date().toISOString();
     return {
       platformId: this.id,
       accountId: request.accountId ?? 'default',
-      nativeSessionId: `muse:${request.bindingKey}:g${request.generation}`,
-      pageOrWindowId: 'muse-main',
+      nativeSessionId: snap.sessionId,
+      pageOrWindowId: snap.url || 'muse-main',
       createdAt: now,
       lastActiveAt: now,
     };
   }
 
-  async resumeSession(_session: NativeSession): Promise<void> {
-    await this.ensurePage();
+  async resumeSession(session: NativeSession): Promise<void> {
+    const page = await this.ensurePage();
+    const snap = await this.inspectPage(page, 3);
+    if (snap.sessionId && session.nativeSessionId && snap.sessionId !== session.nativeSessionId) {
+      throw new MausHubError({
+        category: 'SESSION_DRIFT',
+        component: 'MusePlaywrightAdapter',
+        message: `Muse session drift on resume: expected "${session.nativeSessionId}", observed "${snap.sessionId}"`,
+        details: {
+          expectedSessionId: session.nativeSessionId,
+          observedSessionId: snap.sessionId,
+        },
+      });
+    }
   }
 
   async submit(task: AgentTask): Promise<ExecutionReceipt> {
@@ -331,6 +370,19 @@ export class MusePlaywrightAdapter implements AgentAdapter {
         component: 'MusePlaywrightAdapter',
         message: 'Muse login expired; please sign in again via Dashboard.',
         requiresHuman: true,
+      });
+    }
+
+    const expectedSessionId = task.nativeSession.nativeSessionId;
+    if (before.sessionId && expectedSessionId && before.sessionId !== expectedSessionId) {
+      throw new MausHubError({
+        category: 'SESSION_DRIFT',
+        component: 'MusePlaywrightAdapter',
+        message: `Muse session drift before submit: expected "${expectedSessionId}", observed "${before.sessionId}"`,
+        details: {
+          expectedSessionId,
+          observedSessionId: before.sessionId,
+        },
       });
     }
 
@@ -381,6 +433,7 @@ export class MusePlaywrightAdapter implements AgentAdapter {
     this.activeRuns.set(receipt.externalRunId, {
       task,
       knownIds,
+      expectedSessionId: expectedSessionId || before.sessionId,
       cancelled: false,
       submitted: true,
     });
@@ -403,6 +456,7 @@ export class MusePlaywrightAdapter implements AgentAdapter {
 
     const page = await this.ensurePage();
     const maxWaitMs = this.options.maxWaitMs ?? 20 * 60 * 1000;
+    const pollIntervalMs = this.options.pollIntervalMs ?? 2000;
     const deadline = Date.now() + maxWaitMs;
     let lastReply = '';
     let stableTicks = 0;
@@ -425,7 +479,7 @@ export class MusePlaywrightAdapter implements AgentAdapter {
         return;
       }
 
-      await sleep(2000);
+      await sleep(pollIntervalMs);
       const snap = await this.inspectPage(page, 15);
       if (!snap.loggedIn) {
         yield {
@@ -433,6 +487,16 @@ export class MusePlaywrightAdapter implements AgentAdapter {
           category: 'AUTH_EXPIRED',
           message: 'Muse login expired during generation',
           retryable: false,
+          at: new Date().toISOString(),
+        };
+        return;
+      }
+
+      if (snap.sessionId && run.expectedSessionId && snap.sessionId !== run.expectedSessionId) {
+        yield {
+          type: 'session_drift',
+          expectedSessionId: run.expectedSessionId,
+          observedSessionId: snap.sessionId,
           at: new Date().toISOString(),
         };
         return;
@@ -478,14 +542,20 @@ export class MusePlaywrightAdapter implements AgentAdapter {
             combinedMedia,
           );
           const evidence: CompletionEvidence = {
-            nativeSessionMatches: true,
+            taskId: receipt.taskId,
+            nativeSessionId: receipt.nativeSessionId,
+            observedSessionId: snap.sessionId,
+            nativeSessionMatches: Boolean(
+              snap.sessionId && run.expectedSessionId && snap.sessionId === run.expectedSessionId,
+            ),
             turnPromptAccepted: run.submitted,
             newReplyNodeDetected: newMsgs.length > 0,
             generationEnded: !snap.isGenerating,
-            noPendingApproval: true,
+            noPendingApproval: lastButtons.length === 0,
             stabilityVerified: stableTicks >= 3,
-            completionMarkerDetected: true,
-            attachmentsCollected: true,
+            completionMarkerDetected: !snap.isGenerating && newMsgs.length > 0 && lastButtons.length === 0,
+            attachmentsCollected:
+              combinedMedia.length === 0 || attachments.length === combinedMedia.length,
             verifiedAt: new Date().toISOString(),
           };
           yield {

@@ -1,6 +1,7 @@
 using System;
 using System.Diagnostics;
 using System.Drawing;
+using System.IO;
 using System.Windows.Forms;
 
 namespace MausHubTray
@@ -22,7 +23,7 @@ namespace MausHubTray
         public TrayApplicationContext()
         {
             var menu = new ContextMenuStrip();
-            var openAdmin = new ToolStripMenuItem("打开管理后台", null, (s, e) => OpenUrl(_api.ControlUrl));
+            var openAdmin = new ToolStripMenuItem("打开管理后台", null, (s, e) => OpenUrl(_api.GetDashboardLaunchUrl()));
             _pauseItem.Click += async (s, e) =>
             {
                 try { await _api.PostJsonAsync(_api.SupervisorUrl + "/mode/pause", new { paused = !_intakePaused }); } catch { }
@@ -35,12 +36,12 @@ namespace MausHubTray
                 try { await _api.PostJsonAsync(_api.SupervisorUrl + "/services/maushub-server/restart", new { }); } catch { }
                 await RefreshStatusAsync();
             });
-            serviceMenu.DropDownItems.Add("立即 SQLite 热备", null, async (s, e) =>
+            serviceMenu.DropDownItems.Add("立即加密备份", null, async (s, e) =>
             {
                 try { await _api.PostJsonAsync(_api.ControlUrl + "/api/backup/run", new { }); } catch { }
             });
 
-            var viewErrors = new ToolStripMenuItem("查看异常", null, (s, e) => OpenUrl(_api.ControlUrl + "/#diagnostics"));
+            var viewErrors = new ToolStripMenuItem("查看人工确认与日志", null, (s, e) => OpenUrl(_api.GetDashboardLaunchUrl("#diagnostics")));
             _maintenanceItem.Click += async (s, e) =>
             {
                 try { await _api.PostJsonAsync(_api.SupervisorUrl + "/mode/maintenance", new { enabled = !_maintenanceMode }); } catch { }
@@ -61,12 +62,12 @@ namespace MausHubTray
 
             _notifyIcon = new NotifyIcon
             {
-                Icon = SystemIcons.Application,
+                Icon = LoadTrayIcon(),
                 Text = "MausHub 控制托盘",
                 ContextMenuStrip = menu,
                 Visible = true,
             };
-            _notifyIcon.DoubleClick += (s, e) => OpenUrl(_api.ControlUrl);
+            _notifyIcon.DoubleClick += (s, e) => OpenUrl(_api.GetDashboardLaunchUrl());
 
             _pollTimer.Interval = 5000;
             _pollTimer.Tick += async (s, e) => await RefreshStatusAsync();
@@ -94,6 +95,29 @@ namespace MausHubTray
             _pauseItem.Text = snap.IntakePaused ? "恢复接收新任务" : "暂停接收新任务";
             _maintenanceItem.Text = snap.MaintenanceMode ? "退出维护模式" : "进入维护模式";
             _notifyIcon.Text = "MausHub - " + statusText + " | 任务 " + snap.ActiveTaskCount;
+        }
+
+        private static Icon LoadTrayIcon()
+        {
+            try
+            {
+                var customPath = Environment.GetEnvironmentVariable("MAUSHUB_TRAY_ICON_PATH");
+                var candidates = new[]
+                {
+                    customPath,
+                    Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Programs", "openmausbot", "OpenMausBot.exe"),
+                };
+                foreach (var p in candidates)
+                {
+                    if (!string.IsNullOrWhiteSpace(p) && File.Exists(p))
+                    {
+                        var extracted = Icon.ExtractAssociatedIcon(p);
+                        if (extracted != null) return extracted;
+                    }
+                }
+            }
+            catch { }
+            return SystemIcons.Application;
         }
 
         private static void OpenUrl(string url)

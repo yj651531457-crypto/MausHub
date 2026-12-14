@@ -20,6 +20,7 @@ import { PlatformScheduler } from '@maushub/scheduler';
 import {
   DpapiSecretStore,
   ensureRuntimePaths,
+  generateBackupKeyHex,
   MemorySecretStore,
   resolveRuntimePaths,
   type SecretStore,
@@ -80,6 +81,8 @@ export interface MausHubRuntimeConfig {
   heartbeatIntervalMs?: number;
   allowDirectUnverifiedTestMode?: boolean;
   concurrencyByPlatform?: Record<string, number>;
+  controlToken?: string;
+  autoProvisionControlToken?: boolean;
 }
 
 export interface MausHubRuntime {
@@ -285,6 +288,8 @@ export function createMausHubRuntime(config: MausHubRuntimeConfig = {}): MausHub
   const wxMemSyncClient = new WxMemSyncClient(localCfg.wxMemSyncUrl ?? 'http://127.0.0.1:8798');
   const dashboardDistDir = path.resolve(import.meta.dirname, '..', '..', 'dashboard', 'dist');
 
+  let activeControlToken = config.controlToken ?? process.env.MAUSHUB_CONTROL_TOKEN;
+
   const controlApp = createControlApiServer({
     database,
     paths,
@@ -296,12 +301,16 @@ export function createMausHubRuntime(config: MausHubRuntimeConfig = {}): MausHub
     scheduler,
     automationScheduler,
     wxMemSyncClient,
+    wechatBridge,
+    wechatOwnerId,
     wechatLiveRunner,
     ombReader,
     eventBus,
     settings,
     dashboardDistDir,
     heartbeatIntervalMs: config.heartbeatIntervalMs,
+    controlToken: activeControlToken,
+    getControlToken: () => activeControlToken,
   });
 
   const makeGateway = (platformId: string) =>
@@ -318,6 +327,7 @@ export function createMausHubRuntime(config: MausHubRuntimeConfig = {}): MausHub
       logger,
       heartbeatIntervalMs: config.heartbeatIntervalMs,
       allowDirectUnverifiedTestMode: config.allowDirectUnverifiedTestMode,
+      getSettings: () => settings,
     });
 
   const museApp = makeGateway('muse');
@@ -349,6 +359,14 @@ export function createMausHubRuntime(config: MausHubRuntimeConfig = {}): MausHub
     settings,
     urls,
     async start(): Promise<void> {
+      if (!activeControlToken && config.autoProvisionControlToken) {
+        let stored = await secretStore.get('control_api_token');
+        if (!stored) {
+          stored = generateBackupKeyHex();
+          await secretStore.set('control_api_token', stored);
+        }
+        activeControlToken = stored;
+      }
       await scheduler.recoverOnStartup();
       if (config.enableAutomations) {
         automationScheduler.start();

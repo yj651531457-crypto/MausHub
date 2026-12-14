@@ -14,6 +14,7 @@ if (isMain) {
     adapterMode: mode,
     enableWeChatLiveRunner: process.env.MAUSHUB_ENABLE_WECHAT !== '0',
     enableAutomations: process.env.MAUSHUB_ENABLE_AUTOMATIONS !== '0',
+    autoProvisionControlToken: process.env.MAUSHUB_DISABLE_AUTH !== '1',
   });
 
   await runtime.start();

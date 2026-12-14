@@ -16,8 +16,8 @@ export type TaskStatus = z.infer<typeof TaskStatusSchema>;
 export const ALLOWED_TASK_TRANSITIONS: Record<TaskStatus, readonly TaskStatus[]> = {
   Queued: ['Running', 'Cancelled', 'Failed'],
   Running: ['WaitingApproval', 'WaitingExternal', 'Verifying', 'Suspended', 'Failed', 'Cancelled'],
-  WaitingApproval: ['Running', 'Failed', 'Cancelled'],
-  WaitingExternal: ['Running', 'Verifying', 'Suspended', 'Failed', 'Cancelled'],
+  WaitingApproval: ['Queued', 'Running', 'Failed', 'Cancelled'],
+  WaitingExternal: ['Running', 'WaitingApproval', 'Verifying', 'Suspended', 'Failed', 'Cancelled'],
   Verifying: ['Running', 'Completed', 'WaitingApproval', 'Suspended', 'Failed', 'Cancelled'],
   Suspended: ['Running', 'Failed', 'Cancelled'],
   Completed: [],

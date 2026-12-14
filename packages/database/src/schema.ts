@@ -121,6 +121,8 @@ export const wechatCursors = sqliteTable('wechat_cursors', {
   channelId: text('channel_id').primaryKey(),
   cursor: text('cursor').notNull(),
   threadGeneration: integer('thread_generation').notNull().default(1),
+  ombThreadId: text('omb_thread_id'),
+  contextToken: text('context_token'),
   updatedAt: text('updated_at').notNull(),
 });
 
@@ -149,12 +151,15 @@ export const wechatOutbox = sqliteTable(
   {
     id: text('id').primaryKey(),
     dedupKey: text('dedup_key').notNull(),
+    clientId: text('client_id'),
     taskId: text('task_id'),
     kind: text('kind').notNull(), // 'progress' | 'final' | 'alert'
     recipientId: text('recipient_id').notNull(),
     text: text('text').notNull(),
     attachmentsJson: text('attachments_json').notNull().default('[]'),
     status: text('status').notNull(), // 'pending' | 'sending' | 'delivered' | 'failed'
+    leaseOwner: text('lease_owner'),
+    leaseExpiresAt: text('lease_expires_at'),
     attempts: integer('attempts').notNull().default(0),
     lastError: text('last_error'),
     lastErrorCategory: text('last_error_category'),

@@ -31,6 +31,8 @@ export interface YuanbaoPlaywrightAdapterOptions {
   yuanbaoUrl?: string;
   headless?: boolean;
   maxWaitMs?: number;
+  pollIntervalMs?: number;
+  pageProvider?: () => Promise<PlaywrightPageLike>;
 }
 
 const YUANBAO_MODE_LABELS: Record<string, string | null> = {
@@ -74,6 +76,7 @@ export class YuanbaoPlaywrightAdapter implements AgentAdapter {
       task: AgentTask;
       prevCount: number;
       expectedUrl: string;
+      submitted: boolean;
       cancelled: boolean;
     }
   >();
@@ -98,6 +101,9 @@ export class YuanbaoPlaywrightAdapter implements AgentAdapter {
   }
 
   private async ensurePage(): Promise<PlaywrightPageLike> {
+    if (this.options.pageProvider) {
+      return this.options.pageProvider();
+    }
     if (this.page && !this.page.isClosed()) return this.page;
     if (!this.context) {
       fs.mkdirSync(this.options.profileDir, { recursive: true });
@@ -390,7 +396,9 @@ export class YuanbaoPlaywrightAdapter implements AgentAdapter {
 
   async createSession(request: SessionRequest): Promise<NativeSession> {
     const page = await this.ensurePage();
-    await page.goto(this.baseUrl, { waitUntil: 'domcontentloaded', timeout: 30_000 });
+    if (!page.url().includes('yuanbao.tencent.com')) {
+      await page.goto(this.baseUrl, { waitUntil: 'domcontentloaded', timeout: 30_000 });
+    }
     await page.waitForSelector('.ql-editor[contenteditable="true"]', { timeout: 15_000 }).catch(() => {});
     await this.dismissPopups(page);
 
@@ -414,6 +422,18 @@ export class YuanbaoPlaywrightAdapter implements AgentAdapter {
     ) {
       await page.goto(session.nativeSessionId, { waitUntil: 'domcontentloaded', timeout: 30_000 });
       await page.waitForSelector('.ql-editor[contenteditable="true"]', { timeout: 15_000 }).catch(() => {});
+      const landedUrl = page.url();
+      if (landedUrl !== session.nativeSessionId) {
+        throw new MausHubError({
+          category: 'SESSION_DRIFT',
+          component: 'YuanbaoPlaywrightAdapter',
+          message: `Yuanbao session drift on resume: expected "${session.nativeSessionId}", landed on "${landedUrl}"`,
+          details: {
+            expectedSessionId: session.nativeSessionId,
+            observedSessionId: landedUrl,
+          },
+        });
+      }
     }
   }
 
@@ -472,6 +492,7 @@ export class YuanbaoPlaywrightAdapter implements AgentAdapter {
       task,
       prevCount: before.aiCount,
       expectedUrl: receipt.nativeSessionId,
+      submitted: true,
       cancelled: false,
     });
 
@@ -493,6 +514,7 @@ export class YuanbaoPlaywrightAdapter implements AgentAdapter {
 
     const page = await this.ensurePage();
     const maxWaitMs = this.options.maxWaitMs ?? 20 * 60 * 1000;
+    const pollIntervalMs = this.options.pollIntervalMs ?? 2000;
     const deadline = Date.now() + maxWaitMs;
     let lastText = '';
     let stableTicks = 0;
@@ -515,7 +537,7 @@ export class YuanbaoPlaywrightAdapter implements AgentAdapter {
         return;
       }
 
-      await sleep(2000);
+      await sleep(pollIntervalMs);
       const snap = await this.inspectPage(page);
 
       if (!snap.loggedIn) {
@@ -527,6 +549,20 @@ export class YuanbaoPlaywrightAdapter implements AgentAdapter {
           at: new Date().toISOString(),
         };
         return;
+      }
+
+      if (run.expectedUrl && snap.url && snap.url !== run.expectedUrl) {
+        if (run.expectedUrl === this.baseUrl && snap.url.startsWith(`${this.baseUrl}/`)) {
+          run.expectedUrl = snap.url;
+        } else {
+          yield {
+            type: 'session_drift',
+            expectedSessionId: run.expectedUrl,
+            observedSessionId: snap.url,
+            at: new Date().toISOString(),
+          };
+          return;
+        }
       }
 
       if (snap.aiCount > run.prevCount) {
@@ -548,14 +584,18 @@ export class YuanbaoPlaywrightAdapter implements AgentAdapter {
               latest.media,
             );
             const evidence: CompletionEvidence = {
-              nativeSessionMatches: true,
-              turnPromptAccepted: true,
+              taskId: receipt.taskId,
+              nativeSessionId: run.expectedUrl,
+              observedSessionId: snap.url,
+              nativeSessionMatches: Boolean(snap.url && snap.url === run.expectedUrl),
+              turnPromptAccepted: run.submitted,
               newReplyNodeDetected: snap.aiCount > run.prevCount,
               generationEnded: !snap.isGenerating,
-              noPendingApproval: true,
+              noPendingApproval: snap.loggedIn && !snap.isGenerating,
               stabilityVerified: stableTicks >= 2,
-              completionMarkerDetected: latest.isDone,
-              attachmentsCollected: true,
+              completionMarkerDetected: Boolean(latest.isDone),
+              attachmentsCollected:
+                latest.media.length === 0 || attachments.length === latest.media.length,
               verifiedAt: new Date().toISOString(),
             };
             yield {

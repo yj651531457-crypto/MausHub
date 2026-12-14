@@ -26,6 +26,8 @@ export interface WorkBuddyCdpAdapterOptions {
   cdpUrl?: string;
   mediaDir: string;
   maxWaitMs?: number;
+  pollIntervalMs?: number;
+  withPage?: <T>(fn: (page: PlaywrightPageLike) => Promise<T>) => Promise<T>;
 }
 
 const WORKBUDDY_MODEL_LABELS: Record<string, string | null> = {
@@ -51,8 +53,10 @@ interface WorkBuddyMsgSnap {
 
 interface WorkBuddyPageSnap {
   ready: boolean;
+  sessionId: string;
   currentModel: string;
   isGenerating: boolean;
+  hasPendingApproval: boolean;
   agentCount: number;
   messages: WorkBuddyMsgSnap[];
 }
@@ -99,12 +103,36 @@ async function withWorkBuddyPage<T>(
 async function inspectWorkBuddyPage(page: PlaywrightPageLike): Promise<WorkBuddyPageSnap> {
   return page.evaluate<WorkBuddyPageSnap>(() => {
     const editor = document.querySelector('[data-slate-editor="true"][contenteditable="true"]');
+    const activeItem = document.querySelector(
+      '[data-session-id], [data-conversation-id], [data-task-id], .workspace-task-item.active, .workspace-task-item.is-active, [aria-current="page"]',
+    );
+    const attrSessionId =
+      activeItem?.getAttribute('data-session-id') ||
+      activeItem?.getAttribute('data-conversation-id') ||
+      activeItem?.getAttribute('data-task-id') ||
+      activeItem?.getAttribute('data-id') ||
+      '';
+    const hashMatch = location.hash.match(/(?:session|task|chat|id)=([^&/]+)/i);
+    const headerTitle = (
+      (document.querySelector('.workspace-header-title, .conversation-title, h1') as HTMLElement | null)
+        ?.innerText || ''
+    ).trim();
+    const sessionId =
+      attrSessionId ||
+      (hashMatch?.[1] ?? '') ||
+      (headerTitle ? `wb-title:${headerTitle}` : '') ||
+      (location.hash ? `wb-hash:${location.hash}` : 'wb-active');
+
     const modelBtn = document.querySelector('button[aria-label^="Select model:"]') as HTMLElement | null;
     const currentModel = modelBtn ? (modelBtn.innerText || '').trim() : '';
     const stopBtn = document.querySelector(
       'button[aria-label*="停止"], button[aria-label*="Stop"], button[class*="stop"]',
     ) as HTMLElement | null;
     const isGenerating = Boolean(stopBtn && stopBtn.offsetParent !== null);
+    const approvalEl = document.querySelector(
+      '[class*="approval"], [data-testid*="approval"], [role="dialog"] button[class*="confirm"]',
+    ) as HTMLElement | null;
+    const hasPendingApproval = Boolean(approvalEl && approvalEl.offsetParent !== null);
 
     const agentItems = Array.from(document.querySelectorAll('.cr-agent'));
     const messages = agentItems.slice(-10).map((el) => {
@@ -134,8 +162,10 @@ async function inspectWorkBuddyPage(page: PlaywrightPageLike): Promise<WorkBuddy
 
     return {
       ready: Boolean(editor),
+      sessionId,
       currentModel,
       isGenerating,
+      hasPendingApproval,
       agentCount: agentItems.length,
       messages,
     };
@@ -278,6 +308,8 @@ export class WorkBuddyCdpAdapter implements AgentAdapter {
     {
       task: AgentTask;
       baseline: WorkBuddyBaseline;
+      expectedSessionId: string;
+      submitted: boolean;
       cancelled: boolean;
     }
   >();
@@ -286,6 +318,13 @@ export class WorkBuddyCdpAdapter implements AgentAdapter {
 
   private get cdpUrl(): string {
     return this.options.cdpUrl ?? 'http://127.0.0.1:9223';
+  }
+
+  private async runWithPage<T>(fn: (page: PlaywrightPageLike) => Promise<T>): Promise<T> {
+    if (this.options.withPage) {
+      return this.options.withPage(fn);
+    }
+    return withWorkBuddyPage(this.cdpUrl, fn);
   }
 
   capabilities(): AgentCapabilities {
@@ -303,7 +342,7 @@ export class WorkBuddyCdpAdapter implements AgentAdapter {
 
   async health(): Promise<HealthStatus> {
     try {
-      const snap = await withWorkBuddyPage(this.cdpUrl, (page) => inspectWorkBuddyPage(page));
+      const snap = await this.runWithPage((page) => inspectWorkBuddyPage(page));
       return {
         platformId: this.id,
         ok: snap.ready,
@@ -323,31 +362,53 @@ export class WorkBuddyCdpAdapter implements AgentAdapter {
   }
 
   async createSession(request: SessionRequest): Promise<NativeSession> {
-    await withWorkBuddyPage(this.cdpUrl, async (page) => {
+    const snap = await this.runWithPage(async (page) => {
       const newBtn = page
         .locator('button.workspace-new-task-button[aria-label="新建任务"], button[aria-label="新建任务"]')
         .first();
-      if ((await newBtn.count()) > 0) {
+      if ((await newBtn.count()) > 0 && (await newBtn.isVisible().catch(() => false))) {
         await newBtn.click();
-        await sleep(600);
+        await sleep(this.options.pollIntervalMs ?? 600);
       }
-    }).catch(() => {});
+      return inspectWorkBuddyPage(page);
+    });
+
+    if (!snap.sessionId) {
+      throw new MausHubError({
+        category: 'SESSION_DRIFT',
+        component: 'WorkBuddyCdpAdapter',
+        message: 'Unable to observe a real WorkBuddy native session ID.',
+      });
+    }
 
     const now = new Date().toISOString();
     return {
       platformId: this.id,
       accountId: request.accountId ?? 'default',
-      nativeSessionId: `workbuddy:${request.bindingKey}:g${request.generation}`,
+      nativeSessionId: snap.sessionId,
       pageOrWindowId: 'workbuddy-cdp',
       createdAt: now,
       lastActiveAt: now,
     };
   }
 
-  async resumeSession(_session: NativeSession): Promise<void> {}
+  async resumeSession(session: NativeSession): Promise<void> {
+    const snap = await this.runWithPage((page) => inspectWorkBuddyPage(page));
+    if (snap.sessionId && session.nativeSessionId && snap.sessionId !== session.nativeSessionId) {
+      throw new MausHubError({
+        category: 'SESSION_DRIFT',
+        component: 'WorkBuddyCdpAdapter',
+        message: `WorkBuddy session drift on resume: expected "${session.nativeSessionId}", observed "${snap.sessionId}"`,
+        details: {
+          expectedSessionId: session.nativeSessionId,
+          observedSessionId: snap.sessionId,
+        },
+      });
+    }
+  }
 
   async submit(task: AgentTask): Promise<ExecutionReceipt> {
-    const baseline = await withWorkBuddyPage(this.cdpUrl, async (page) => {
+    const baseline = await this.runWithPage(async (page) => {
       const before = await inspectWorkBuddyPage(page);
       if (!before.ready) {
         throw new MausHubError({
@@ -355,6 +416,21 @@ export class WorkBuddyCdpAdapter implements AgentAdapter {
           component: 'WorkBuddyCdpAdapter',
           message: 'WorkBuddy composer not ready',
           retryable: true,
+        });
+      }
+      if (
+        before.sessionId &&
+        task.nativeSession.nativeSessionId &&
+        before.sessionId !== task.nativeSession.nativeSessionId
+      ) {
+        throw new MausHubError({
+          category: 'SESSION_DRIFT',
+          component: 'WorkBuddyCdpAdapter',
+          message: `WorkBuddy session drift before submit: expected "${task.nativeSession.nativeSessionId}", observed "${before.sessionId}"`,
+          details: {
+            expectedSessionId: task.nativeSession.nativeSessionId,
+            observedSessionId: before.sessionId,
+          },
         });
       }
 
@@ -423,6 +499,8 @@ export class WorkBuddyCdpAdapter implements AgentAdapter {
     this.activeRuns.set(receipt.externalRunId, {
       task,
       baseline,
+      expectedSessionId: task.nativeSession.nativeSessionId,
+      submitted: true,
       cancelled: false,
     });
 
@@ -465,9 +543,15 @@ export class WorkBuddyCdpAdapter implements AgentAdapter {
         return;
       }
 
-      await sleep(2000);
-      const outcome = await withWorkBuddyPage(this.cdpUrl, async (page) => {
+      await sleep(this.options.pollIntervalMs ?? 2000);
+      const outcome = await this.runWithPage(async (page) => {
         const snap = await inspectWorkBuddyPage(page);
+        if (snap.sessionId && run.expectedSessionId && snap.sessionId !== run.expectedSessionId) {
+          return { drift: true as const, observedSessionId: snap.sessionId };
+        }
+        if (snap.hasPendingApproval) {
+          return { waitingApproval: true as const };
+        }
         const latest = findNewWorkBuddyReply(snap, run.baseline);
         if (latest && (latest.text || latest.media.length > 0)) {
           if (!snap.isGenerating && latest.isDone && latest.text === lastText) {
@@ -484,23 +568,57 @@ export class WorkBuddyCdpAdapter implements AgentAdapter {
               'workbuddy',
               latest.media,
             );
-            return { completed: true as const, text: latest.text, attachments };
+            return {
+              completed: true as const,
+              text: latest.text,
+              attachments,
+              snap,
+              latest,
+              mediaCount: latest.media.length,
+            };
           }
         }
         return { completed: false as const };
       });
 
-      if (outcome.completed) {
+      if ('drift' in outcome && outcome.drift) {
+        yield {
+          type: 'session_drift',
+          expectedSessionId: run.expectedSessionId,
+          observedSessionId: outcome.observedSessionId,
+          at: new Date().toISOString(),
+        };
+        return;
+      }
+
+      if ('waitingApproval' in outcome && outcome.waitingApproval) {
+        yield {
+          type: 'waiting_approval',
+          reason: 'WorkBuddy requires manual approval confirmation',
+          at: new Date().toISOString(),
+        };
+        return;
+      }
+
+      if ('completed' in outcome && outcome.completed) {
         yield { type: 'verifying', at: new Date().toISOString() };
         const evidence: CompletionEvidence = {
-          nativeSessionMatches: true,
-          turnPromptAccepted: true,
-          newReplyNodeDetected: true,
-          generationEnded: true,
-          noPendingApproval: true,
+          taskId: receipt.taskId,
+          nativeSessionId: run.expectedSessionId,
+          observedSessionId: outcome.snap.sessionId,
+          nativeSessionMatches: Boolean(
+            outcome.snap.sessionId &&
+              run.expectedSessionId &&
+              outcome.snap.sessionId === run.expectedSessionId,
+          ),
+          turnPromptAccepted: run.submitted,
+          newReplyNodeDetected: Boolean(outcome.latest),
+          generationEnded: !outcome.snap.isGenerating,
+          noPendingApproval: !outcome.snap.hasPendingApproval,
           stabilityVerified: stableTicks >= 2,
-          completionMarkerDetected: true,
-          attachmentsCollected: true,
+          completionMarkerDetected: Boolean(outcome.latest.isDone),
+          attachmentsCollected:
+            outcome.mediaCount === 0 || outcome.attachments.length === outcome.mediaCount,
           verifiedAt: new Date().toISOString(),
         };
         yield {
