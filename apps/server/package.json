@@ -1,0 +1,39 @@
+{
+  "name": "@maushub/server",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "start": "node dist/index.js"
+  },
+  "dependencies": {
+    "@maushub/adapter-muse": "workspace:*",
+    "@maushub/adapter-workbuddy": "workspace:*",
+    "@maushub/adapter-yuanbao": "workspace:*",
+    "@maushub/context-router": "workspace:*",
+    "@maushub/contracts": "workspace:*",
+    "@maushub/core": "workspace:*",
+    "@maushub/database": "workspace:*",
+    "@maushub/feeds": "workspace:*",
+    "@maushub/observability": "workspace:*",
+    "@maushub/openmausbot": "workspace:*",
+    "@maushub/result-delivery": "workspace:*",
+    "@maushub/scheduler": "workspace:*",
+    "@maushub/security": "workspace:*",
+    "@maushub/session-manager": "workspace:*",
+    "@maushub/wechat": "workspace:*",
+    "@maushub/wxmemsync": "workspace:*",
+    "drizzle-orm": "^0.45.4",
+    "fastify": "^5.7.4"
+  }
+}

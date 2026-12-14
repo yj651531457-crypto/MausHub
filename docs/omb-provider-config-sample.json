@@ -1,0 +1,85 @@
+{
+  "instances": {
+    "maushub-muse": {
+      "driver": "openai-compat",
+      "displayName": "MausHub Muse (Isolated)",
+      "access": "custom",
+      "config": {
+        "url": "http://127.0.0.1:18897/v1",
+        "apiKeyEnv": "MAUSHUB_LOCAL_KEY",
+        "model": "muse-ai",
+        "localConcurrency": 1,
+        "managedModels": [
+          "muse-ai"
+        ],
+        "customHeaders": {
+          "enabled": true,
+          "headers": [
+            { "name": "X-OMB-Thread", "value": "{threadId}", "required": false },
+            { "name": "X-OMB-Bot", "value": "{botId}", "required": false },
+            { "name": "X-OMB-Turn", "value": "{turnId}", "required": false },
+            { "name": "X-OMB-Instance", "value": "{providerInstanceId}", "required": false }
+          ]
+        }
+      }
+    },
+    "maushub-yuanbao": {
+      "driver": "openai-compat",
+      "displayName": "MausHub Yuanbao (Isolated)",
+      "access": "custom",
+      "config": {
+        "url": "http://127.0.0.1:18898/v1",
+        "apiKeyEnv": "MAUSHUB_LOCAL_KEY",
+        "model": "yuanbao-auto",
+        "localConcurrency": 1,
+        "managedModels": [
+          "yuanbao-auto",
+          "yuanbao-fast",
+          "yuanbao-think",
+          "yuanbao-expert"
+        ],
+        "customHeaders": {
+          "enabled": true,
+          "headers": [
+            { "name": "X-OMB-Thread", "value": "{threadId}", "required": false },
+            { "name": "X-OMB-Bot", "value": "{botId}", "required": false },
+            { "name": "X-OMB-Turn", "value": "{turnId}", "required": false },
+            { "name": "X-OMB-Instance", "value": "{providerInstanceId}", "required": false }
+          ]
+        }
+      }
+    },
+    "maushub-workbuddy": {
+      "driver": "openai-compat",
+      "displayName": "MausHub WorkBuddy (Isolated)",
+      "access": "custom",
+      "config": {
+        "url": "http://127.0.0.1:18899/v1",
+        "apiKeyEnv": "MAUSHUB_LOCAL_KEY",
+        "model": "workbuddy-auto",
+        "localConcurrency": 1,
+        "managedModels": [
+          "workbuddy-auto",
+          "wb-hy4-flash",
+          "wb-hy4",
+          "wb-deepseek-v4-pro",
+          "wb-glm-5.4",
+          "wb-kimi-k3.1-pro",
+          "wb-minimax-m4",
+          "workbuddy-fast",
+          "workbuddy-balanced",
+          "workbuddy-max"
+        ],
+        "customHeaders": {
+          "enabled": true,
+          "headers": [
+            { "name": "X-OMB-Thread", "value": "{threadId}", "required": false },
+            { "name": "X-OMB-Bot", "value": "{botId}", "required": false },
+            { "name": "X-OMB-Turn", "value": "{turnId}", "required": false },
+            { "name": "X-OMB-Instance", "value": "{providerInstanceId}", "required": false }
+          ]
+        }
+      }
+    }
+  }
+}

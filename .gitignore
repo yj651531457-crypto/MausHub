@@ -1,0 +1,17 @@
+node_modules/
+dist/
+*.tsbuildinfo
+*.db
+*.db-wal
+*.db-shm
+.env
+.env.*
+secrets/
+runtime/
+logs/
+media/
+browser-profiles/
+*.pem
+*.key
+credentials.json
+.DS_Store
