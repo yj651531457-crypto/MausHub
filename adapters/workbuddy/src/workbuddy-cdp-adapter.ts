@@ -341,14 +341,55 @@ export class WorkBuddyCdpAdapter implements AgentAdapter {
   }
 
   async health(): Promise<HealthStatus> {
+    const checkedAt = new Date().toISOString();
+    if (this.options.withPage) {
+      try {
+        const snap = await this.runWithPage((page) => inspectWorkBuddyPage(page));
+        return {
+          platformId: this.id,
+          ok: snap.ready,
+          authenticated: snap.ready,
+          reason: snap.ready ? undefined : 'WorkBuddy composer not ready',
+          checkedAt,
+        };
+      } catch (err) {
+        return {
+          platformId: this.id,
+          ok: false,
+          authenticated: false,
+          reason: err instanceof Error ? err.message : String(err),
+          checkedAt,
+        };
+      }
+    }
+
     try {
-      const snap = await this.runWithPage((page) => inspectWorkBuddyPage(page));
+      const base = this.cdpUrl.replace(/\/+$/, '');
+      const res = await fetch(`${base}/json/list`, {
+        signal: AbortSignal.timeout(2000),
+      });
+      if (!res.ok) {
+        return {
+          platformId: this.id,
+          ok: false,
+          authenticated: false,
+          reason: `WorkBuddy CDP /json/list HTTP ${res.status}`,
+          checkedAt,
+        };
+      }
+      const targets = (await res.json()) as Array<{ type?: string; url?: string }>;
+      const found = targets.some(
+        (t) =>
+          t.type === 'page' &&
+          typeof t.url === 'string' &&
+          (t.url.includes('renderer/index.html') || t.url.toLowerCase().includes('workbuddy')),
+      );
       return {
         platformId: this.id,
-        ok: snap.ready,
-        authenticated: snap.ready,
-        reason: snap.ready ? undefined : 'WorkBuddy composer not ready',
-        checkedAt: new Date().toISOString(),
+        ok: found,
+        authenticated: found,
+        reason: found ? undefined : 'WorkBuddy renderer page not found on CDP',
+        checkedAt,
       };
     } catch (err) {
       return {
@@ -356,7 +397,7 @@ export class WorkBuddyCdpAdapter implements AgentAdapter {
         ok: false,
         authenticated: false,
         reason: err instanceof Error ? err.message : String(err),
-        checkedAt: new Date().toISOString(),
+        checkedAt,
       };
     }
   }

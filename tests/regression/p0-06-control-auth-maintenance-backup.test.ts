@@ -91,8 +91,10 @@ describe('P0-06 Regression: Maintenance/Pause, Confirmations, Cancel, Delivery C
     expect(maintBody.error?.code).toBe('MAINTENANCE_MODE');
 
     // Also ensure maintenance rejection without x-omb-* headers does NOT create noisy pending_confirmations
+    const strictDir = createTempDir('maushub-p006-strict-');
+    dirs.push(strictDir);
     const strictRuntime = createMausHubRuntime({
-      dataDir: createTempDir('maushub-p006-strict-'),
+      dataDir: strictDir,
       adapterMode: 'stub',
       allowDirectUnverifiedTestMode: false,
       ports: { control: 0, muse: 0, yuanbao: 0, workbuddy: 0 },

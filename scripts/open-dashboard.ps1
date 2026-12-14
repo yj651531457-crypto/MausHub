@@ -11,11 +11,23 @@ function Test-ControlReady($url) {
   }
 }
 
-if (-not (Test-ControlReady $controlUrl)) {
+function Test-PortListening($port) {
+  return [bool](Get-NetTCPConnection -LocalPort $port -State Listen -ErrorAction SilentlyContinue)
+}
+
+$serverListening = (Test-ControlReady $controlUrl) -or (Test-PortListening 18890)
+$supListening = Test-PortListening 18891
+$trayRunning = [bool](Get-Process -Name 'MausHubTray' -ErrorAction SilentlyContinue)
+
+if (-not $serverListening -and -not $supListening) {
   $supVbs = Join-Path $repoRoot 'scripts\run-supervisor-hidden.vbs'
-  $trayVbs = Join-Path $repoRoot 'scripts\run-tray-hidden.vbs'
   if (Test-Path $supVbs) { Start-Process 'wscript.exe' -ArgumentList "//nologo `"$supVbs`"" -WindowStyle Hidden }
+}
+if (-not $trayRunning) {
+  $trayVbs = Join-Path $repoRoot 'scripts\run-tray-hidden.vbs'
   if (Test-Path $trayVbs) { Start-Process 'wscript.exe' -ArgumentList "//nologo `"$trayVbs`"" -WindowStyle Hidden }
+}
+if (-not $serverListening) {
   for ($i = 0; $i -lt 16; $i++) {
     Start-Sleep -Milliseconds 500
     if (Test-ControlReady $controlUrl) { break }

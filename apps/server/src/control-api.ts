@@ -5,6 +5,7 @@ import Fastify, { type FastifyInstance } from 'fastify';
 import { desc, eq } from 'drizzle-orm';
 import { runWorkBuddyCheckin } from '@maushub/adapter-workbuddy';
 import { AdapterRegistry, TaskStateMachine } from '@maushub/core';
+import type { AgentAdapter, HealthStatus } from '@maushub/contracts';
 import {
   pendingConfirmations,
   wechatInbox,
@@ -154,12 +155,73 @@ export function createControlApiServer(options: ControlApiOptions): FastifyInsta
     }
   });
 
-  app.get('/api/health', async () => {
+  const healthCache = new Map<string, { value: HealthStatus; expiresAt: number }>();
+  const HEALTH_CACHE_TTL_MS = 15_000;
+  const HEALTH_PROBE_TIMEOUT_MS = 2500;
+
+  const probeAdapterHealth = async (
+    adapter: AgentAdapter,
+    forceRefresh = false,
+  ): Promise<HealthStatus> => {
+    const nowMs = Date.now();
+    const cached = healthCache.get(adapter.id);
+    if (!forceRefresh && cached && cached.expiresAt > nowMs) {
+      return cached.value;
+    }
+
+    let timeoutHandle: NodeJS.Timeout | null = null;
+    try {
+      const result = await Promise.race([
+        adapter.health(),
+        new Promise<HealthStatus>((resolve) => {
+          timeoutHandle = setTimeout(() => {
+            resolve({
+              platformId: adapter.id,
+              ok: false,
+              authenticated: false,
+              reason: `Health check timed out after ${HEALTH_PROBE_TIMEOUT_MS}ms`,
+              checkedAt: new Date().toISOString(),
+            });
+          }, HEALTH_PROBE_TIMEOUT_MS);
+        }),
+      ]);
+      healthCache.set(adapter.id, { value: result, expiresAt: Date.now() + HEALTH_CACHE_TTL_MS });
+      return result;
+    } catch (err) {
+      const fallback: HealthStatus = {
+        platformId: adapter.id,
+        ok: false,
+        authenticated: false,
+        reason: err instanceof Error ? err.message : String(err),
+        checkedAt: new Date().toISOString(),
+      };
+      healthCache.set(adapter.id, { value: fallback, expiresAt: Date.now() + 5000 });
+      return fallback;
+    } finally {
+      if (timeoutHandle) clearTimeout(timeoutHandle);
+    }
+  };
+
+  const getCachedPlatformsHealth = async (forceRefresh = false): Promise<HealthStatus[]> => {
     const adapters = options.registry.listAdapters();
-    const health = await Promise.all(adapters.map((a) => a.health()));
+    return Promise.all(adapters.map((a) => probeAdapterHealth(a, forceRefresh)));
+  };
+
+  app.get('/api/health', async () => {
+    const platforms = options.registry.listAdapters().map(
+      (a) =>
+        healthCache.get(a.id)?.value ?? {
+          platformId: a.id,
+          ok: true,
+          authenticated: true,
+          reason: 'Cached pending',
+          checkedAt: new Date().toISOString(),
+        },
+    );
     return {
-      ok: health.every((h) => h.ok),
-      platforms: health,
+      ok: true,
+      serverReady: true,
+      platforms,
       intakePaused: options.settings.intakePaused,
       maintenanceMode: options.settings.maintenanceMode,
       checkedAt: new Date().toISOString(),
@@ -181,8 +243,7 @@ export function createControlApiServer(options: ControlApiOptions): FastifyInsta
       .where(eq(pendingConfirmations.status, 'open'))
       .all();
 
-    const adapters = options.registry.listAdapters();
-    const platforms = await Promise.all(adapters.map((a) => a.health()));
+    const platforms = await getCachedPlatformsHealth(false);
     const wechat = options.wechatLiveRunner?.getStatus() ?? {
       running: false,
       connected: false,
@@ -221,7 +282,7 @@ export function createControlApiServer(options: ControlApiOptions): FastifyInsta
     async (req, reply) => {
       const adapter = options.registry.getAdapter(req.params.platform);
       if (!adapter) return reply.code(404).send({ error: 'Adapter not found' });
-      const health = await adapter.health();
+      const health = await probeAdapterHealth(adapter, true);
       return { health };
     },
   );
